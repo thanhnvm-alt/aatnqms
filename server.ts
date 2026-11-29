@@ -1118,7 +1118,10 @@ app.post('/api/inspections/sync', async (_req, res) => {
 app.post('/api/inspections', async (req: any, res) => {
   try {
     const result = await dbMod.upsertInspectionRecord(req.body, getActorId(req), req.authUser);
-    res.json(result);
+    res.json({
+      ...result,
+      inspection: result?.inspection ? storageService.signPublicMediaUrls(result.inspection, 86400) : result?.inspection,
+    });
   } catch (err: any) {
     sendErr(res, err);
   }

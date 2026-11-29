@@ -20,6 +20,7 @@ interface InspectionDetailProps {
   onEdit: (id: string) => void;
   onDelete: (id: string) => void;
   onApprove?: (id: string, signature: string, extraInfo?: any) => Promise<void>;
+  onInspectionSync?: (latest: Inspection) => void;
   onPostComment?: (id: string, comment: NCRComment) => Promise<void>;
   workshops?: Workshop[];
 }
@@ -28,7 +29,7 @@ import { SignaturePad } from './SignaturePad';
 import { TwoTierApproval } from './TwoTierApproval';
 import { } from '../src/utils';
 
-export const InspectionDetailFRS: React.FC<InspectionDetailProps> = ({ inspection, user, onBack, onEdit, onDelete, onApprove, onPostComment, workshops = [] }) => {
+export const InspectionDetailFRS: React.FC<InspectionDetailProps> = ({ inspection, user, onBack, onEdit, onDelete, onApprove, onInspectionSync, onPostComment, workshops = [] }) => {
   const [newComment, setNewComment] = useState('');
   const [isSubmittingComment, setIsSubmittingComment] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -202,7 +203,7 @@ export const InspectionDetailFRS: React.FC<InspectionDetailProps> = ({ inspectio
             ))}
         </div>
 
-        <TwoTierApproval inspection={inspection} user={user} onApprove={onApprove!} />
+        <TwoTierApproval inspection={inspection} user={user} onApprove={onApprove!} onInspectionSync={onInspectionSync} />
 
         {/* --- DISCUSSION SECTION --- */}
         <section className="bg-white dark:bg-slate-900 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm overflow-hidden flex flex-col mb-10">

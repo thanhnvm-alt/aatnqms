@@ -10,7 +10,8 @@ interface InspectionDetailProps {
   onBack: () => void;
   onEdit: (id: string) => void;
   onDelete: (id: string) => void;
-  onApprove?: (id: string, signature: string) => Promise<void>;
+  onApprove?: (id: string, signature: string, extraInfo?: any) => Promise<void>;
+  onInspectionSync?: (latest: Inspection) => void;
   onPostComment?: (id: string, comment: NCRComment) => Promise<void>;
   workshops?: Workshop[];
 }
@@ -21,7 +22,7 @@ import QRCode from 'qrcode';
 import { Download, Camera, MessageSquare, Send, ImageIcon as ImageIconLucide } from 'lucide-react';
 import { ImageEditorModal } from './ImageEditorModal';
 
-export const InspectionDetailSPR: React.FC<InspectionDetailProps> = ({ inspection, user, onBack, onEdit, onDelete, onApprove, onPostComment }) => {
+export const InspectionDetailSPR: React.FC<InspectionDetailProps> = ({ inspection, user, onBack, onEdit, onDelete, onApprove, onInspectionSync, onPostComment }) => {
   const [qrCodeUrl, setQrCodeUrl] = useState<string>('');
   
   useEffect(() => {
@@ -186,7 +187,7 @@ export const InspectionDetailSPR: React.FC<InspectionDetailProps> = ({ inspectio
                     </div>
                 ))}
             </div>
-            <TwoTierApproval inspection={inspection} user={user} onApprove={onApprove!} />
+            <TwoTierApproval inspection={inspection} user={user} onApprove={onApprove!} onInspectionSync={onInspectionSync} />
 
             {/* --- DISCUSSION SECTION --- */}
             <section className="bg-white dark:bg-slate-900 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm overflow-hidden flex flex-col mb-10">

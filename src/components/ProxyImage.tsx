@@ -17,6 +17,7 @@ interface ProxyImageProps {
   onClick?: React.MouseEventHandler<HTMLDivElement>;
   allowDirectOpen?: boolean;
   onReplace?: () => void;
+  interactiveErrorActions?: boolean;
 }
 
 type ImageErrorKind = '404' | 'drive' | 'generic' | null;
@@ -47,6 +48,7 @@ export const ProxyImage: React.FC<ProxyImageProps> = ({
   onClick,
   allowDirectOpen = true,
   onReplace,
+  interactiveErrorActions = true,
 }) => {
   const [error, setError] = React.useState(false);
   const [errorKind, setErrorKind] = React.useState<ImageErrorKind>(null);
@@ -143,74 +145,91 @@ export const ProxyImage: React.FC<ProxyImageProps> = ({
     <div className="flex flex-col gap-1 w-fit" onClick={onClick}>
       <div className={`relative overflow-hidden bg-slate-100 dark:bg-slate-800 rounded-xl group/img ${className}`}>
         {error ? (
-          <div
-            className={`relative z-20 w-full h-full min-h-[80px] p-1.5 flex flex-col items-center justify-center text-center rounded-xl border ${
-              isMissingLegacy
-                ? 'bg-red-50/95 dark:bg-red-950/40 border-red-200 dark:border-red-900/60'
-                : 'bg-amber-50/95 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900/60'
-            }`}
-            title={
-              isMissingLegacy
-                ? 'Tệp ảnh cũ không còn tồn tại trên bộ nhớ tạm máy chủ (404). Vui lòng tải ảnh mới nếu cần.'
-                : 'Không thể nạp ảnh từ máy chủ. Bấm Thử lại để kết nối lại.'
-            }
-          >
+          interactiveErrorActions ? (
             <div
-              className={`w-6 h-6 rounded-full flex items-center justify-center mb-1 shrink-0 ${
+              className={`relative z-20 w-full h-full min-h-[80px] p-1.5 flex flex-col items-center justify-center text-center rounded-xl border ${
                 isMissingLegacy
-                  ? 'bg-red-100 text-red-600 dark:bg-red-900/60 dark:text-red-300'
-                  : 'bg-amber-100 text-amber-600 dark:bg-amber-900/60 dark:text-amber-300'
+                  ? 'bg-red-50/95 dark:bg-red-950/40 border-red-200 dark:border-red-900/60'
+                  : 'bg-amber-50/95 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900/60'
               }`}
+              title={
+                isMissingLegacy
+                  ? 'Tệp ảnh cũ không còn tồn tại trên bộ nhớ tạm máy chủ (404). Vui lòng tải ảnh mới nếu cần.'
+                  : 'Không thể nạp ảnh từ máy chủ. Bấm Thử lại để kết nối lại.'
+              }
+            >
+              <div
+                className={`w-6 h-6 rounded-full flex items-center justify-center mb-1 shrink-0 ${
+                  isMissingLegacy
+                    ? 'bg-red-100 text-red-600 dark:bg-red-900/60 dark:text-red-300'
+                    : 'bg-amber-100 text-amber-600 dark:bg-amber-900/60 dark:text-amber-300'
+                }`}
+              >
+                {isMissingLegacy ? (
+                  <ImageOff className="w-3.5 h-3.5" />
+                ) : (
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                )}
+              </div>
+              <span
+                className={`text-[10px] font-semibold leading-tight line-clamp-1 mb-1.5 px-0.5 ${
+                  isMissingLegacy
+                    ? 'text-red-700 dark:text-red-300'
+                    : 'text-amber-800 dark:text-amber-200'
+                }`}
+              >
+                {errorTitle}
+              </span>
+              <div className="flex flex-col gap-1 w-full px-0.5">
+                <button
+                  type="button"
+                  onClick={handleRetry}
+                  className="w-full min-h-[26px] py-0.5 px-1.5 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-[10px] font-semibold rounded flex items-center justify-center gap-1 transition-colors cursor-pointer"
+                  title="Thử tải lại ảnh"
+                >
+                  <RefreshCw className="w-2.5 h-2.5" />
+                  <span>Thử lại</span>
+                </button>
+                {onReplace && (
+                  <button
+                    type="button"
+                    onClick={handleReplaceClick}
+                    className="w-full min-h-[26px] py-0.5 px-1.5 bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-semibold rounded flex items-center justify-center gap-1 transition-colors cursor-pointer"
+                    title="Tải ảnh mới thay thế"
+                  >
+                    <Upload className="w-2.5 h-2.5" />
+                    <span>Tải ảnh mới</span>
+                  </button>
+                )}
+                {showDriveButton && (
+                  <button
+                    type="button"
+                    onClick={handleOpenDrive}
+                    className="w-full min-h-[24px] py-0.5 px-1 bg-blue-600 hover:bg-blue-700 text-white text-[9px] font-semibold rounded flex items-center justify-center gap-1 transition-colors cursor-pointer"
+                    title="Mở tệp trên Google Drive"
+                  >
+                    <ExternalLink className="w-2.5 h-2.5" />
+                    <span>Mở Drive</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div
+              className={`w-full h-full flex items-center justify-center rounded-md border ${
+                isMissingLegacy
+                  ? 'bg-red-50/95 dark:bg-red-950/40 border-red-200 dark:border-red-900/60 text-red-600 dark:text-red-300'
+                  : 'bg-amber-50/95 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900/60 text-amber-600 dark:text-amber-300'
+              }`}
+              title={errorTitle}
             >
               {isMissingLegacy ? (
-                <ImageOff className="w-3.5 h-3.5" />
+                <ImageOff className="w-4 h-4" />
               ) : (
-                <AlertTriangle className="w-3.5 h-3.5" />
+                <AlertTriangle className="w-4 h-4" />
               )}
             </div>
-            <span
-              className={`text-[10px] font-semibold leading-tight line-clamp-1 mb-1.5 px-0.5 ${
-                isMissingLegacy
-                  ? 'text-red-700 dark:text-red-300'
-                  : 'text-amber-800 dark:text-amber-200'
-              }`}
-            >
-              {errorTitle}
-            </span>
-            <div className="flex flex-col gap-1 w-full px-0.5">
-              <button
-                type="button"
-                onClick={handleRetry}
-                className="w-full min-h-[26px] py-0.5 px-1.5 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-[10px] font-semibold rounded flex items-center justify-center gap-1 transition-colors cursor-pointer"
-                title="Thử tải lại ảnh"
-              >
-                <RefreshCw className="w-2.5 h-2.5" />
-                <span>Thử lại</span>
-              </button>
-              {onReplace && (
-                <button
-                  type="button"
-                  onClick={handleReplaceClick}
-                  className="w-full min-h-[26px] py-0.5 px-1.5 bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-semibold rounded flex items-center justify-center gap-1 transition-colors cursor-pointer"
-                  title="Tải ảnh mới thay thế"
-                >
-                  <Upload className="w-2.5 h-2.5" />
-                  <span>Tải ảnh mới</span>
-                </button>
-              )}
-              {showDriveButton && (
-                <button
-                  type="button"
-                  onClick={handleOpenDrive}
-                  className="w-full min-h-[24px] py-0.5 px-1 bg-blue-600 hover:bg-blue-700 text-white text-[9px] font-semibold rounded flex items-center justify-center gap-1 transition-colors cursor-pointer"
-                  title="Mở tệp trên Google Drive"
-                >
-                  <ExternalLink className="w-2.5 h-2.5" />
-                  <span>Mở Drive</span>
-                </button>
-              )}
-            </div>
-          </div>
+          )
         ) : (
           <img
             src={proxiedSrc}

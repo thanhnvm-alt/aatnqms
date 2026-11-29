@@ -20,6 +20,7 @@ interface InspectionDetailProps {
   onEdit: (id: string) => void;
   onDelete: (id: string) => void;
   onApprove?: (id: string, signature: string, extraInfo?: any) => Promise<void>;
+  onInspectionSync?: (latest: Inspection) => void;
   onPostComment?: (id: string, comment: NCRComment) => Promise<void>;
   onViewOnPlan?: (inspection: Inspection) => void;
 }
@@ -29,7 +30,7 @@ import { TwoTierApproval } from './TwoTierApproval';
 import QRCode from 'qrcode';
 import { Download } from 'lucide-react';
 
-export const InspectionDetailSITE: React.FC<InspectionDetailProps> = ({ inspection, user, onBack, onEdit, onDelete, onApprove, onPostComment, onViewOnPlan }) => {
+export const InspectionDetailSITE: React.FC<InspectionDetailProps> = ({ inspection, user, onBack, onEdit, onDelete, onApprove, onInspectionSync, onPostComment, onViewOnPlan }) => {
   const [qrCodeUrl, setQrCodeUrl] = useState<string>('');
   
   useEffect(() => {
@@ -282,7 +283,7 @@ export const InspectionDetailSITE: React.FC<InspectionDetailProps> = ({ inspecti
                 ))}
             </div>
 
-            <TwoTierApproval inspection={inspection} user={user} onApprove={onApprove!} />
+            <TwoTierApproval inspection={inspection} user={user} onApprove={onApprove!} onInspectionSync={onInspectionSync} />
 
             {/* Discussion section */}
             <section className="bg-white dark:bg-slate-900 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm overflow-hidden flex flex-col mb-10">

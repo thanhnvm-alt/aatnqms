@@ -473,7 +473,7 @@ const App = () => {
 
   const updateSingleInspection = async (id: string, notifySuccess: boolean = true) => {
     try {
-      const updated = await fetchInspectionById(id);
+      const updated = await fetchInspectionById(id, { noCache: true });
       if (updated) {
         setInspections(prev => prev.map(item => item.id === id ? updated : item));
         setActiveInspection(updated);
@@ -501,7 +501,7 @@ const App = () => {
       }
       const fullInspection = isPublicView
         ? await fetchPublicInspectionById(id)
-        : await fetchInspectionById(id);
+        : await fetchInspectionById(id, { noCache: true });
       if (fullInspection) {
         setActiveInspection(fullInspection);
         setView('DETAIL');
@@ -549,7 +549,7 @@ const App = () => {
       if (!id) {
         throw new Error("Không tìm thấy mã hồ sơ.");
       }
-      const fullInspection = await fetchInspectionById(id); 
+      const fullInspection = await fetchInspectionById(id, { noCache: true }); 
       if (fullInspection) {
         if (!canUserModifyInspection(fullInspection, user)) {
             alert("Bạn không có quyền sửa hồ sơ này (Hồ sơ đã được duyệt/ký hoặc không phải do bạn tạo).");
@@ -787,28 +787,38 @@ const App = () => {
                           }
                           setDeleteInspectionId(id);
                         }, 
+                        onInspectionSync: (latest: Inspection) => {
+                          if (!latest?.id) return;
+                          setActiveInspection(latest);
+                          setInspections(prev => prev.map(item => item.id === latest.id ? latest : item));
+                        },
                   onApprove: async (id: string, sig: string, extra: any = {}) => { 
                     try {
-                      const updated = { ...activeInspection, ...extra };
-                      const oldStatus = String(activeInspection.status || '').toUpperCase();
+                      const { __baseInspection, ...cleanExtra } = extra || {};
+                      const baseRecord = (__baseInspection && __baseInspection.id === id) ? __baseInspection : activeInspection;
+                      const updated = { ...baseRecord, ...cleanExtra };
+                      const oldStatus = String(baseRecord.status || '').toUpperCase();
                       
                       // Handle explicit status or default to APPROVED only if no explicit status provided
-                      if (extra?.status) {
-                        updated.status = String(extra.status).toUpperCase() as InspectionStatus;
-                      } else if (sig || extra?.managerSignature) {
+                      if (cleanExtra?.status) {
+                        updated.status = String(cleanExtra.status).toUpperCase() as InspectionStatus;
+                      } else if (sig || cleanExtra?.managerSignature) {
                         updated.status = InspectionStatus.APPROVED;
                       }
 
-                      if (sig || extra?.managerSignature) {
-                        updated.managerSignature = sig || extra.managerSignature;
-                        updated.managerName = extra.managerName || user.name;
+                      if (sig || cleanExtra?.managerSignature) {
+                        updated.managerSignature = sig || cleanExtra.managerSignature;
+                        updated.managerName = cleanExtra.managerName || user.name;
                       }
                       
-                      await saveInspectionToSheet(updated); 
+                      const saveRes = await saveInspectionToSheet(updated); 
+                      const savedRecord = saveRes?.inspection ? { ...updated, ...saveRes.inspection } : updated;
+                      setActiveInspection(savedRecord);
+                      setInspections(prev => prev.map(item => item.id === id ? savedRecord : item));
                       
-                      const nextStatusUpper = String(updated.status || '').toUpperCase();
+                      const nextStatusUpper = String(savedRecord.status || '').toUpperCase();
                       if ((nextStatusUpper === 'APPROVED' || nextStatusUpper === 'VERIFIED' || nextStatusUpper === 'LOCKED') && oldStatus !== nextStatusUpper) {
-                        const inspector = users.find(u => u.name === updated.inspectorName);
+                        const inspector = users.find(u => u.name === savedRecord.inspectorName);
                         if (inspector) {
                           const actionTitle =
                             nextStatusUpper === 'LOCKED'
@@ -820,19 +830,19 @@ const App = () => {
                             userId: inspector.id,
                             type: 'SUCCESS',
                             title: actionTitle,
-                            message: `${user.name} đã cập nhật phiếu ${updated.type} sang trạng thái ${nextStatusUpper}`,
-                            link: { view: 'DETAIL', id: updated.id }
+                            message: `${user.name} đã cập nhật phiếu ${savedRecord.type} sang trạng thái ${nextStatusUpper}`,
+                            link: { view: 'DETAIL', id: savedRecord.id }
                           });
                         }
                       } else if (nextStatusUpper === 'REJECTED') {
-                        const inspector = users.find(u => u.name === updated.inspectorName);
+                        const inspector = users.find(u => u.name === savedRecord.inspectorName);
                         if (inspector) {
                           createNotification({
                             userId: inspector.id,
                             type: 'NCR',
                             title: 'Phiếu bị từ chối',
-                            message: `Quản lý ${user.name} đã từ chối phiếu ${updated.type} của bạn`,
-                            link: { view: 'DETAIL', id: updated.id }
+                            message: `Quản lý ${user.name} đã từ chối phiếu ${savedRecord.type} của bạn`,
+                            link: { view: 'DETAIL', id: savedRecord.id }
                           });
                         }
                       }
@@ -845,18 +855,28 @@ const App = () => {
                   }, 
                   onPostComment: async (id: string, cmt: any) => {
                     try {
-                      const updated = { ...activeInspection, comments: [...(activeInspection.comments || []), cmt] };
-                      await saveInspectionToSheet(updated); 
+                      let baseRecord = activeInspection;
+                      try {
+                        const fresh = await fetchInspectionById(id, { noCache: true });
+                        if (fresh && fresh.id === id) baseRecord = fresh;
+                      } catch {
+                        // fallback to activeInspection
+                      }
+                      const updated = { ...baseRecord, comments: [...(baseRecord.comments || []), cmt] };
+                      const saveRes = await saveInspectionToSheet(updated); 
+                      const savedRecord = saveRes?.inspection ? { ...updated, ...saveRes.inspection } : updated;
+                      setActiveInspection(savedRecord);
+                      setInspections(prev => prev.map(item => item.id === id ? savedRecord : item));
                       
-                      if (user.name !== updated.inspectorName) {
-                        const inspector = users.find(u => u.name === updated.inspectorName);
+                      if (user.name !== savedRecord.inspectorName) {
+                        const inspector = users.find(u => u.name === savedRecord.inspectorName);
                         if (inspector) {
                           createNotification({
                             userId: inspector.id,
                             type: 'MESSAGE',
                             title: 'Bình luận mới',
-                            message: `${user.name} vừa bình luận trong phiếu ${updated.type}`,
-                            link: { view: 'DETAIL', id: updated.id }
+                            message: `${user.name} vừa bình luận trong phiếu ${savedRecord.type}`,
+                            link: { view: 'DETAIL', id: savedRecord.id }
                           });
                         }
                       }

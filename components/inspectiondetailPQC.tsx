@@ -23,6 +23,7 @@ interface InspectionDetailProps {
   onEdit: (id: string) => void;
   onDelete: (id: string) => void;
   onApprove?: (id: string, signature: string, extraInfo?: any) => Promise<void>;
+  onInspectionSync?: (latest: Inspection) => void;
   onPostComment?: (id: string, comment: NCRComment) => Promise<void>;
   workshops?: Workshop[];
 }
@@ -32,7 +33,7 @@ import { TwoTierApproval } from './TwoTierApproval';
 
 import QRCode from 'qrcode';
 
-export const InspectionDetailPQC: React.FC<InspectionDetailProps> = ({ inspection, user, onBack, onEdit, onDelete, onApprove, onPostComment }) => {
+export const InspectionDetailPQC: React.FC<InspectionDetailProps> = ({ inspection, user, onBack, onEdit, onDelete, onApprove, onInspectionSync, onPostComment }) => {
   const [isProcessing, setIsProcessing] = useState(false);
   const [qrCodeUrl, setQrCodeUrl] = useState<string>('');
   
@@ -344,7 +345,7 @@ export const InspectionDetailPQC: React.FC<InspectionDetailProps> = ({ inspectio
                 {inspection.images && inspection.images.length > 0 ? (
                     <div className="flex gap-3 overflow-x-auto no-scrollbar py-2">
                         {inspection.images.map((img, i) => (
-                            <button type="button" key={i} onClick={() => setLightboxState({ images: inspection.images!, index: i })} className="shrink-0 cursor-zoom-in hover:scale-105 transition-all rounded-2xl">
+                            <div role="button" tabIndex={0} key={i} onClick={() => setLightboxState({ images: inspection.images!, index: i })} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setLightboxState({ images: inspection.images!, index: i }); } }} className="shrink-0 cursor-zoom-in hover:scale-105 transition-all rounded-2xl">
                                 <ProxyImage 
                                     src={typeof img === 'string' ? img : (img as any).url_hd} 
                                     alt="Ảnh hiện trường" 
@@ -352,7 +353,7 @@ export const InspectionDetailPQC: React.FC<InspectionDetailProps> = ({ inspectio
                                     showTimestamp={true}
                                     timestamp={typeof img === 'object' ? ((img as any).created_at || inspection.date) : inspection.date}
                                 />
-                            </button>
+                            </div>
                         ))}
                     </div>
                 ) : (
@@ -388,7 +389,7 @@ export const InspectionDetailPQC: React.FC<InspectionDetailProps> = ({ inspectio
                         {item.images && item.images.length > 0 && (
                             <div className="flex gap-2 overflow-x-auto no-scrollbar py-1 mt-2">
                                 {item.images.map((img, i) => (
-                                    <button type="button" key={i} onClick={() => setLightboxState({ images: item.images!, index: i })} className="shrink-0 cursor-zoom-in hover:scale-105 transition-all rounded-xl">
+                                    <div role="button" tabIndex={0} key={i} onClick={() => setLightboxState({ images: item.images!, index: i })} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setLightboxState({ images: item.images!, index: i }); } }} className="shrink-0 cursor-zoom-in hover:scale-105 transition-all rounded-xl">
                                         <ProxyImage 
                                             src={typeof img === 'string' ? img : (img as any).url_hd} 
                                             alt="Ảnh hạng mục" 
@@ -396,7 +397,7 @@ export const InspectionDetailPQC: React.FC<InspectionDetailProps> = ({ inspectio
                                             showTimestamp={true}
                                             timestamp={typeof img === 'object' ? ((img as any).created_at || inspection.date) : inspection.date}
                                         />
-                                    </button>
+                                    </div>
                                 ))}
                             </div>
                         )}
@@ -506,7 +507,7 @@ export const InspectionDetailPQC: React.FC<InspectionDetailProps> = ({ inspectio
             )}
 
             {/* --- APPROVAL LOGS --- */}
-            <TwoTierApproval inspection={inspection} user={user} onApprove={onApprove!} />
+            <TwoTierApproval inspection={inspection} user={user} onApprove={onApprove!} onInspectionSync={onInspectionSync} />
 
             {/* --- DISCUSSION --- */}
             <section className="bg-white dark:bg-slate-900 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm overflow-hidden flex flex-col mb-10">

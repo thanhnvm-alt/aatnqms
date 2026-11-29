@@ -2638,7 +2638,18 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
     }
   }
 
-  return { success: true, inspection: { ...payload, id, type: typeUpper, status: statusVal, version: nextVersion, updatedAt: nowTs } };
+  return {
+    success: true,
+    inspection: {
+      ...payload,
+      ...fullData,
+      id,
+      type: typeUpper,
+      status: statusVal,
+      version: nextVersion,
+      updatedAt: nowTs,
+    },
+  };
 }
 
 export async function softDeleteInspectionRecord(id: string, actorId?: string | null) {
@@ -2710,8 +2721,10 @@ export async function restoreInspectionRecord(id: string, actorId?: string | nul
 
   for (const tbl of ALL_FORM_TABLES) {
     try {
+      const tblCols = await getTableColumns(tbl).catch(() => new Set<string>());
+      const bumpVersionSql = tblCols.has('version') ? ', version = COALESCE(version, 1) + 1' : '';
       const r = await query(
-        `UPDATE ${SCHEMA}."${tbl}" SET deleted_at = NULL, updated_at = $1 WHERE id = $2 AND deleted_at IS NOT NULL RETURNING status`,
+        `UPDATE ${SCHEMA}."${tbl}" SET deleted_at = NULL, updated_at = $1${bumpVersionSql} WHERE id = $2 AND deleted_at IS NOT NULL RETURNING status`,
         [nowTs, id]
       );
       if (r.rows.length > 0 && r.rows[0].status) {
@@ -2722,7 +2735,9 @@ export async function restoreInspectionRecord(id: string, actorId?: string | nul
     }
   }
 
-  await query(`UPDATE ${SCHEMA}.inspections SET status = $1, updated_at = $2 WHERE id = $3`, [restoredStatus, nowTs, id]);
+  const inspCols = await getTableColumns('inspections').catch(() => new Set<string>());
+  const inspBumpSql = inspCols.has('version') ? ', version = COALESCE(version, 1) + 1' : '';
+  await query(`UPDATE ${SCHEMA}.inspections SET status = $1, updated_at = $2${inspBumpSql} WHERE id = $3`, [restoredStatus, nowTs, id]);
   await restoreTraceabilityIndex(id, restoredStatus);
 
   // Mandatory RESTORE_ACTION audit log per M12 AGENTS.md spec

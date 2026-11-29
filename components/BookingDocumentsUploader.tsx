@@ -399,9 +399,16 @@ export const BookingDocumentsUploader: React.FC<BookingDocumentsUploaderProps> =
                       >
                         <div className="flex items-center gap-2 min-w-0 flex-1">
                           {isImg ? (
-                            <button
-                              type="button"
+                            <div
+                              role="button"
+                              tabIndex={0}
                               onClick={() => handleOpenItemReview(item)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  handleOpenItemReview(item);
+                                }
+                              }}
                               className="shrink-0 cursor-zoom-in rounded-md overflow-hidden border border-slate-200 dark:border-slate-700"
                               title={`Review tài liệu: ${item.name}`}
                             >
@@ -410,8 +417,9 @@ export const BookingDocumentsUploader: React.FC<BookingDocumentsUploaderProps> =
                                 alt={item.name}
                                 className="w-10 h-10 object-cover rounded-md"
                                 allowDirectOpen={false}
+                                interactiveErrorActions={false}
                               />
-                            </button>
+                            </div>
                           ) : (
                             <span className="px-1.5 py-0.5 rounded bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300 font-mono text-[10px] font-bold shrink-0">
                               {extBadge}

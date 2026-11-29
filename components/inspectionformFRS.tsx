@@ -474,9 +474,9 @@ export const InspectionFormFRS: React.FC<InspectionFormProps> = ({ initialData, 
                 <button onClick={() => { setActiveUploadId('MAIN'); fileInputRef.current?.click(); }} className="min-w-[68px] min-h-[68px] bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 rounded-xl flex flex-col items-center justify-center text-slate-500 dark:text-slate-400 shrink-0 transition-all active:scale-95" type="button"><ImageIcon className="w-5 h-5 mb-1"/><span className="font-bold uppercase text-[9px]">Thiết bị</span></button>
                 {formData.images?.map((img, idx) => (
                     <div key={idx} className="relative w-16 h-16 rounded-xl border border-slate-200 dark:border-slate-700 shrink-0 group">
-                            <button type="button" className="w-full h-full rounded-xl overflow-hidden block cursor-zoom-in" onClick={() => handleEditImage('MAIN', formData.images || [], idx)}>
+                            <div role="button" tabIndex={0} className="w-full h-full rounded-xl overflow-hidden block cursor-zoom-in" onClick={() => handleEditImage('MAIN', formData.images || [], idx)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleEditImage('MAIN', formData.images || [], idx); } }}>
                                 <ProxyImage src={img} alt="Ảnh hiện trường" className="w-full h-full object-cover" />
-                            </button>
+                            </div>
                             <button onClick={(e) => { e.stopPropagation(); setFormData({...formData, images: formData.images?.filter((_, i) => i !== idx)}); }} className="absolute -top-1.5 -right-1.5 w-6 h-6 flex items-center justify-center bg-red-500 text-white rounded-full opacity-100 lg:opacity-0 lg:group-hover:opacity-100 transition-opacity shadow-sm" type="button" aria-label="Xóa ảnh"><X className="w-3 h-3"/></button>
                         </div>
                 ))}
@@ -575,9 +575,9 @@ export const InspectionFormFRS: React.FC<InspectionFormProps> = ({ initialData, 
                                 <div className="flex gap-2 mt-2 overflow-x-auto no-scrollbar py-1.5 pr-1.5">
                                     {item.images.map((im, i) => (
                                         <div key={i} className="relative w-12 h-12 shrink-0 border border-slate-200 dark:border-slate-700 rounded-lg group">
-                                            <button type="button" className="w-full h-full rounded-lg overflow-hidden block cursor-zoom-in" onClick={() => handleEditImage('ITEM', item.images || [], i, item.id)}>
+                                            <div role="button" tabIndex={0} className="w-full h-full rounded-lg overflow-hidden block cursor-zoom-in" onClick={() => handleEditImage('ITEM', item.images || [], i, item.id)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleEditImage('ITEM', item.images || [], i, item.id); } }}>
                                                 <ProxyImage src={im} alt="Ảnh lỗi" className="w-full h-full object-cover" />
-                                            </button>
+                                            </div>
                                             <button onClick={(e) => { e.stopPropagation(); const newImgs = item.images?.filter((_, idx) => idx !== i); handleItemChange(actualIndex, 'images', newImgs); }} className="absolute -top-1.5 -right-1.5 w-6 h-6 flex items-center justify-center bg-red-500 text-white rounded-full opacity-100 lg:opacity-0 lg:group-hover:opacity-100 transition-opacity shadow-sm" type="button" aria-label="Xóa ảnh"><X className="w-3 h-3"/></button>
                                         </div>
                                     ))}

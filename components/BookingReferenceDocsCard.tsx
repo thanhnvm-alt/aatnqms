@@ -105,9 +105,16 @@ export const BookingReferenceDocsCard: React.FC<BookingReferenceDocsCardProps> =
               key={`${item.id}_${idx}`}
               className="flex items-center justify-between gap-2.5 p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-blue-300 dark:hover:border-blue-700 transition-colors"
             >
-              <button
-                type="button"
+              <div
+                role="button"
+                tabIndex={0}
                 onClick={() => setReviewIndex(idx)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setReviewIndex(idx);
+                  }
+                }}
                 className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
                 title={`Xem tài liệu: ${item.name}`}
               >
@@ -118,6 +125,7 @@ export const BookingReferenceDocsCard: React.FC<BookingReferenceDocsCardProps> =
                       alt={item.name}
                       className="w-11 h-11 object-cover rounded-md"
                       allowDirectOpen={false}
+                      interactiveErrorActions={false}
                     />
                   </div>
                 ) : (
@@ -142,7 +150,7 @@ export const BookingReferenceDocsCard: React.FC<BookingReferenceDocsCardProps> =
                     {isGoogleDriveUrl(item.url) ? 'Google Drive' : item.sourceType === 'LINK' ? 'Liên kết ngoài' : 'Tệp đính kèm'}
                   </div>
                 </div>
-              </button>
+              </div>
 
               <button
                 type="button"

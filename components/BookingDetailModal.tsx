@@ -1082,9 +1082,16 @@ export const BookingDetailModal: React.FC<BookingDetailModalProps> = ({
                               const openHref = getAttachmentActionUrl(imgItem.url);
                               return (
                                 <div key={imgItem.id} className="group relative">
-                                  <button
-                                    type="button"
+                                  <div
+                                    role="button"
+                                    tabIndex={0}
                                     onClick={() => openAttachmentReview(imgItem.id, imgItem.url)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter' || e.key === ' ') {
+                                        e.preventDefault();
+                                        openAttachmentReview(imgItem.id, imgItem.url);
+                                      }
+                                    }}
                                     className="block rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 cursor-zoom-in hover:ring-2 hover:ring-blue-500 transition-all"
                                     title={`Review tài liệu: ${imgItem.name}`}
                                   >
@@ -1094,7 +1101,7 @@ export const BookingDetailModal: React.FC<BookingDetailModalProps> = ({
                                       className="w-16 h-16 object-cover rounded-lg"
                                       allowDirectOpen={false}
                                     />
-                                  </button>
+                                  </div>
                                 </div>
                               );
                             })}

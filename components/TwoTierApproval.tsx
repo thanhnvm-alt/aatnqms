@@ -1,24 +1,26 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { Inspection, InspectionStatus, User, RoleObject, hasInspectionApprovalPermission } from '../types';
-import { ShieldCheck, CheckSquare, X, RefreshCw, AlertCircle, Sparkles, Ban, FastForward, Lock, Clock, History, ChevronDown, ChevronUp } from 'lucide-react';
+import { ShieldCheck, CheckSquare, X, RefreshCw, AlertCircle, Sparkles, Ban, FastForward, Lock, Clock, History, ChevronDown, ChevronUp, CheckCircle2 } from 'lucide-react';
 import { SignaturePad } from './SignaturePad';
 import { getProxyImageUrl } from '../src/utils';
-import { fetchRoles, fetchInspectionAuditLogs, fetchUsers, uploadQMSImage } from '../services/apiService';
+import { fetchRoles, fetchInspectionAuditLogs, fetchUsers, uploadQMSImage, fetchInspectionById, isOptimisticLockConflictError } from '../services/apiService';
 import { ConfirmDialog } from '../src/components/qms';
 
 interface TwoTierApprovalProps {
   inspection: Inspection;
   user: User;
   onApprove: (id: string, signature: string, extraInfo?: any) => Promise<void>;
+  onInspectionSync?: (latest: Inspection) => void;
 }
 
-export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, user, onApprove }) => {
+export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, user, onApprove, onInspectionSync }) => {
   const isGuest = String(user?.role || '').toUpperCase() === 'GUEST' || user?.id === 'guest';
   const [roles, setRoles] = useState<RoleObject[]>([]);
   const [showModal, setShowModal] = useState<false | 'SIGN1' | 'SIGN2'>(false);
   const [signature, setSignature] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isSyncingVersion, setIsSyncingVersion] = useState(false);
   const [users, setUsers] = useState<User[]>([]);
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
   const [isAuditLoading, setIsAuditLoading] = useState(false);
@@ -27,8 +29,12 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
   const [showRejectModal, setShowRejectModal] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
   const [actionError, setActionError] = useState('');
+  const [actionConflict, setActionConflict] = useState(false);
   const [modalError, setModalError] = useState('');
+  const [modalConflict, setModalConflict] = useState(false);
   const [rejectError, setRejectError] = useState('');
+  const [rejectConflict, setRejectConflict] = useState(false);
+  const [syncNotice, setSyncNotice] = useState('');
 
   useEffect(() => {
     if (!inspection.id || isGuest) return;
@@ -456,9 +462,155 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
   const canSignL2 = hasSignPermission('SIGN2');
   const isAdminUser = String(effectiveUser.role || '').toUpperCase() === 'ADMIN';
 
+  type SyncTargetMode = 'SIGN1' | 'SIGN2' | 'LOCK' | 'REJECT' | 'RELOAD';
+
+  const evaluateLatestEligibility = (
+    latest: Inspection,
+    mode: SyncTargetMode
+  ): { ok: boolean; reason?: string } => {
+    const latestStatus = String(latest.status || '').trim().toUpperCase();
+    const latestHasL1 = Boolean(latest.teamLeadSignature && String(latest.teamLeadSignature).trim());
+    const latestHasL2 = Boolean(latest.managerSignature && String(latest.managerSignature).trim());
+
+    if (latestStatus === 'LOCKED') {
+      return {
+        ok: false,
+        reason: 'Hồ sơ đã được khóa vĩnh viễn (LOCKED) bởi người dùng khác. Đã cập nhật trạng thái mới nhất.',
+      };
+    }
+    if (mode === 'SIGN1') {
+      if (latestHasL1 || latestStatus === 'VERIFIED' || latestStatus === 'APPROVED' || latestStatus === 'COMPLETED') {
+        return {
+          ok: false,
+          reason: 'Phiếu đã được xác nhận cấp L1 hoặc phê duyệt bởi người dùng khác. Đã cập nhật bản mới nhất.',
+        };
+      }
+      if (latestStatus === 'REJECTED') {
+        return {
+          ok: false,
+          reason: 'Phiếu vừa bị từ chối/trả lại bởi người dùng khác. Vui lòng kiểm tra lại nội dung mới nhất.',
+        };
+      }
+    } else if (mode === 'SIGN2') {
+      if (latestHasL2 || latestStatus === 'APPROVED' || latestStatus === 'COMPLETED') {
+        return {
+          ok: false,
+          reason: 'Phiếu đã được phê duyệt cấp L2 bởi người dùng khác. Đã cập nhật bản mới nhất.',
+        };
+      }
+      if (latestStatus === 'REJECTED') {
+        return {
+          ok: false,
+          reason: 'Phiếu vừa bị từ chối/trả lại bởi người dùng khác. Đã cập nhật bản mới nhất.',
+        };
+      }
+    } else if (mode === 'LOCK') {
+      if (!latestHasL2 && !['APPROVED', 'COMPLETED'].includes(latestStatus)) {
+        return {
+          ok: false,
+          reason: 'Trạng thái mới nhất trên máy chủ chưa đủ điều kiện khóa hồ sơ ISO. Đã cập nhật bản mới nhất.',
+        };
+      }
+    } else if (mode === 'REJECT') {
+      if (latestStatus === 'REJECTED') {
+        return {
+          ok: false,
+          reason: 'Phiếu đã ở trạng thái Từ chối (REJECTED) bởi người dùng khác. Đã cập nhật bản mới nhất.',
+        };
+      }
+    }
+    return { ok: true };
+  };
+
+  const syncLatestInspectionFromServer = async (
+    mode: SyncTargetMode
+  ): Promise<{ ok: boolean; latest?: Inspection; reason?: string }> => {
+    if (!inspection.id || isGuest) {
+      return { ok: true, latest: inspection };
+    }
+    setIsSyncingVersion(true);
+    try {
+      const [latest] = await Promise.all([
+        fetchInspectionById(inspection.id, { noCache: true }),
+        fetchInspectionAuditLogs(inspection.id)
+          .then((logs) => {
+            if (Array.isArray(logs)) setAuditLogs(logs);
+          })
+          .catch(() => {}),
+      ]);
+
+      if (!latest || !latest.id) {
+        return { ok: true, latest: inspection };
+      }
+
+      onInspectionSync?.(latest);
+      const eligibility = evaluateLatestEligibility(latest, mode);
+      return { ok: eligibility.ok, latest, reason: eligibility.reason };
+    } catch {
+      return { ok: true, latest: inspection };
+    } finally {
+      setIsSyncingVersion(false);
+    }
+  };
+
+  const openSigningModal = async (mode: 'SIGN1' | 'SIGN2') => {
+    setModalError('');
+    setModalConflict(false);
+    setActionError('');
+    setActionConflict(false);
+    setSyncNotice('');
+    setSignature(effectiveUser.signature_template || '');
+    setShowModal(mode);
+
+    const syncRes = await syncLatestInspectionFromServer(mode);
+    if (!syncRes.ok && syncRes.reason) {
+      setModalError(syncRes.reason);
+      setModalConflict(false);
+    }
+  };
+
+  const handleReloadLatestForConflict = async (context: 'SIGN' | 'LOCK' | 'REJECT') => {
+    setSyncNotice('');
+    const mode: SyncTargetMode =
+      context === 'SIGN' ? (showModal || 'SIGN1') : context === 'LOCK' ? 'LOCK' : 'REJECT';
+    const syncRes = await syncLatestInspectionFromServer(mode);
+
+    if (context === 'SIGN') {
+      if (syncRes.ok) {
+        setModalError('');
+        setModalConflict(false);
+        setSyncNotice('Đã tải phiên bản mới nhất — chữ ký của bạn được giữ nguyên, hãy bấm XÁC NHẬN CHỮ KÝ để tiếp tục.');
+      } else {
+        setModalConflict(false);
+        setModalError(syncRes.reason || 'Hồ sơ đã thay đổi trạng thái không thể ký tiếp.');
+      }
+    } else if (context === 'LOCK') {
+      if (syncRes.ok) {
+        setActionError('');
+        setActionConflict(false);
+        setSyncNotice('Đã tải phiên bản mới nhất — bạn có thể bấm Khóa hồ sơ ISO để tiếp tục.');
+      } else {
+        setActionConflict(false);
+        setActionError(syncRes.reason || 'Hồ sơ đã thay đổi trạng thái.');
+      }
+    } else if (context === 'REJECT') {
+      if (syncRes.ok) {
+        setRejectError('');
+        setRejectConflict(false);
+        setSyncNotice('Đã tải phiên bản mới nhất — nội dung từ chối của bạn được giữ nguyên, hãy bấm Xác nhận từ chối.');
+      } else {
+        setRejectConflict(false);
+        setRejectError(syncRes.reason || 'Hồ sơ đã thay đổi trạng thái.');
+      }
+    }
+  };
+
   const handleSigningSubmit = async () => {
     setModalError('');
+    setModalConflict(false);
     setActionError('');
+    setActionConflict(false);
+    setSyncNotice('');
     if (!signature) {
       setModalError('Vui lòng ký tên trước khi xác nhận.');
       return;
@@ -471,47 +623,74 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
       setModalError('Bạn không có quyền phê duyệt báo cáo cấp L2 (SIGN2).');
       return;
     }
+    const mode = showModal === 'SIGN1' ? 'SIGN1' : 'SIGN2';
     setIsProcessing(true);
     try {
+      // 1. Tự động đồng bộ phiên bản mới nhất trước khi ký
+      const syncRes = await syncLatestInspectionFromServer(mode);
+      if (!syncRes.ok) {
+        setModalError(syncRes.reason || 'Hồ sơ đã thay đổi trạng thái trên máy chủ.');
+        setModalConflict(false);
+        return;
+      }
+      const baseRecord = syncRes.latest || inspection;
+
       let resolvedSig = signature;
       if (resolvedSig.startsWith('data:')) {
         resolvedSig = await uploadQMSImage(resolvedSig, {
           entityType: 'INSPECTION',
-          entityId: inspection.id || 'new',
-          ma_ct: inspection.ma_ct || (inspection as any).projectCode || inspection.ma_nha_may || undefined,
-          role: showModal === 'SIGN1' ? 'SIGNATURE_TEAMLEAD' : 'SIGNATURE_MANAGER',
+          entityId: baseRecord.id || 'new',
+          ma_ct: baseRecord.ma_ct || (baseRecord as any).projectCode || baseRecord.ma_nha_may || undefined,
+          role: mode === 'SIGN1' ? 'SIGNATURE_TEAMLEAD' : 'SIGNATURE_MANAGER',
         });
+        setSignature(resolvedSig);
       }
       const nowISO = new Date().toISOString();
-      if (showModal === 'SIGN1') {
-        await onApprove(inspection.id, '', {
+      if (mode === 'SIGN1') {
+        await onApprove(baseRecord.id, '', {
           teamLeadSignature: resolvedSig,
           teamLeadName: effectiveUser.name,
           teamLeadDate: nowISO,
           status: InspectionStatus.VERIFIED,
           updatedAt: nowISO,
+          version: baseRecord.version,
+          __baseInspection: baseRecord,
         });
-      } else if (showModal === 'SIGN2') {
-        await onApprove(inspection.id, resolvedSig, {
+      } else {
+        await onApprove(baseRecord.id, resolvedSig, {
           managerSignature: resolvedSig,
           managerName: effectiveUser.name,
           managerDate: nowISO,
           status: InspectionStatus.APPROVED,
           updatedAt: nowISO,
+          version: baseRecord.version,
+          __baseInspection: baseRecord,
         });
       }
       setShowModal(false);
       setSignature('');
+      setSyncNotice('');
     } catch (e) {
+      const isConflict = isOptimisticLockConflictError(e);
+      setModalConflict(isConflict);
       setModalError('Lỗi khi ký duyệt: ' + (e instanceof Error ? e.message : 'Thất bại'));
     } finally {
       setIsProcessing(false);
     }
   };
 
-  const handleLockFinal = () => {
+  const handleLockFinal = async () => {
     setActionError('');
-    if (!hasManagerSig) {
+    setActionConflict(false);
+    setSyncNotice('');
+    const syncRes = await syncLatestInspectionFromServer('LOCK');
+    if (!syncRes.ok) {
+      setActionError(syncRes.reason || 'Không thể khóa hồ sơ ở trạng thái hiện tại.');
+      return;
+    }
+    const latest = syncRes.latest || inspection;
+    const latestHasL2 = Boolean(latest.managerSignature && String(latest.managerSignature).trim());
+    if (!latestHasL2) {
       setActionError('Không thể khóa hồ sơ ISO (LOCKED) khi chưa có chữ ký phê duyệt cấp L2.');
       return;
     }
@@ -521,46 +700,80 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
   const confirmLockFinal = async () => {
     setShowLockConfirm(false);
     setActionError('');
+    setActionConflict(false);
+    setSyncNotice('');
     setIsProcessing(true);
     try {
-      await onApprove(inspection.id, '', {
+      const syncRes = await syncLatestInspectionFromServer('LOCK');
+      if (!syncRes.ok) {
+        setActionError(syncRes.reason || 'Hồ sơ đã thay đổi trạng thái trên máy chủ.');
+        return;
+      }
+      const baseRecord = syncRes.latest || inspection;
+      await onApprove(baseRecord.id, '', {
         status: InspectionStatus.LOCKED,
         updatedAt: new Date().toISOString(),
+        version: baseRecord.version,
+        __baseInspection: baseRecord,
       });
     } catch (e) {
+      const isConflict = isOptimisticLockConflictError(e);
+      setActionConflict(isConflict);
       setActionError('Lỗi khi khóa hồ sơ: ' + (e instanceof Error ? e.message : 'Thất bại'));
     } finally {
       setIsProcessing(false);
     }
   };
 
-  const handleReject = () => {
+  const handleReject = async () => {
     setActionError('');
+    setActionConflict(false);
     setRejectError('');
+    setRejectConflict(false);
+    setSyncNotice('');
     if (!canSignL2 && !isAuthorizedTeam) {
       setActionError('Không thuộc thẩm quyền quản lý: Bạn không thuộc Tổ QC quản lý của người lập phiếu này.');
       return;
     }
     setRejectReason('');
     setShowRejectModal(true);
+
+    const syncRes = await syncLatestInspectionFromServer('REJECT');
+    if (!syncRes.ok && syncRes.reason) {
+      setRejectError(syncRes.reason);
+      setRejectConflict(false);
+    }
   };
 
   const submitReject = async () => {
     setRejectError('');
+    setRejectConflict(false);
+    setSyncNotice('');
     if (!rejectReason.trim()) {
       setRejectError('Vui lòng nhập lý do từ chối hợp lệ.');
       return;
     }
     setIsProcessing(true);
     try {
-      await onApprove(inspection.id, '', {
+      const syncRes = await syncLatestInspectionFromServer('REJECT');
+      if (!syncRes.ok) {
+        setRejectError(syncRes.reason || 'Hồ sơ đã thay đổi trạng thái trên máy chủ.');
+        return;
+      }
+      const baseRecord = syncRes.latest || inspection;
+      await onApprove(baseRecord.id, '', {
         status: InspectionStatus.REJECTED,
-        summary: (inspection.summary || '') + '\n\n[LÝ DO TỪ CHỐI]: ' + rejectReason.trim(),
+        summary: (baseRecord.summary || '') + '\n\n[LÝ DO TỪ CHỐI]: ' + rejectReason.trim(),
         updatedAt: new Date().toISOString(),
+        version: baseRecord.version,
+        __baseInspection: baseRecord,
       });
       setShowRejectModal(false);
       setRejectReason('');
+      setSyncNotice('');
     } catch (e) {
+      const isConflict = isOptimisticLockConflictError(e);
+      setRejectConflict(isConflict);
       setRejectError('Lỗi từ chối phiếu: ' + (e instanceof Error ? e.message : 'Thất bại'));
     } finally {
       setIsProcessing(false);
@@ -723,9 +936,31 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
       </div>
 
       {actionError && (
-        <div className="p-3 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded-xl text-xs text-red-600 dark:text-red-400 font-semibold flex items-start gap-2">
-          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-          <span>{actionError}</span>
+        <div className="p-3 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded-xl text-xs text-red-600 dark:text-red-400 font-semibold space-y-2">
+          <div className="flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{actionError}</span>
+          </div>
+          {actionConflict && (
+            <div className="pl-6">
+              <button
+                type="button"
+                onClick={() => handleReloadLatestForConflict('LOCK')}
+                disabled={isSyncingVersion || isProcessing}
+                className="min-h-[44px] sm:min-h-[36px] px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 text-xs font-bold hover:bg-red-100/70 dark:hover:bg-red-900/40 inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncingVersion ? 'animate-spin' : ''}`} />
+                <span>Tải bản mới nhất</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {!showModal && !showRejectModal && syncNotice && (
+        <div className="p-3 bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/50 rounded-xl text-xs text-emerald-700 dark:text-emerald-300 font-semibold flex items-start gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>{syncNotice}</span>
         </div>
       )}
 
@@ -813,7 +1048,7 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
                     isAuthorizedTeam ? (
                       <button 
                         type="button"
-                        onClick={() => { setModalError(''); setSignature(effectiveUser.signature_template || ''); setShowModal('SIGN1'); }}
+                        onClick={() => openSigningModal('SIGN1')}
                         className="min-h-[44px] lg:min-h-[38px] px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-[10px] font-black uppercase tracking-wider shadow-md transition-all active:scale-95 flex items-center gap-1.5 focus:outline-none"
                       >
                         <CheckSquare className="w-3.5 h-3.5" /> Ký xác nhận L1
@@ -883,11 +1118,7 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
                 {showSign2Button ? (
                   <button 
                     type="button"
-                    onClick={() => {
-                      setModalError('');
-                      setSignature(effectiveUser.signature_template || '');
-                      setShowModal('SIGN2');
-                    }}
+                    onClick={() => openSigningModal('SIGN2')}
                     className="min-h-[44px] lg:min-h-[38px] px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-[10px] font-black uppercase tracking-wider shadow-md transition-all active:scale-95 flex items-center gap-1.5 focus:outline-none"
                   >
                     <ShieldCheck className="w-3.5 h-3.5" /> Ký phê duyệt L2
@@ -939,9 +1170,31 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
 
             <div className="flex-1 min-h-0 overflow-y-auto no-scrollbar p-3.5 sm:p-5 space-y-3.5">
               {modalError && (
-                <div className="p-3 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded-xl text-xs text-red-600 dark:text-red-400 font-semibold flex items-start gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{modalError}</span>
+                <div className="p-3 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded-xl text-xs text-red-600 dark:text-red-400 font-semibold space-y-2.5">
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{modalError}</span>
+                  </div>
+                  {modalConflict && (
+                    <div className="pl-6">
+                      <button
+                        type="button"
+                        onClick={() => handleReloadLatestForConflict('SIGN')}
+                        disabled={isSyncingVersion || isProcessing}
+                        className="min-h-[44px] sm:min-h-[36px] px-3.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 text-xs font-bold hover:bg-red-100/70 dark:hover:bg-red-900/40 inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isSyncingVersion ? 'animate-spin' : ''}`} />
+                        <span>Tải bản mới để ký tiếp</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {syncNotice && !modalError && (
+                <div className="p-3 bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/50 rounded-xl text-xs text-emerald-700 dark:text-emerald-300 font-semibold flex items-start gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{syncNotice}</span>
                 </div>
               )}
 
@@ -1018,9 +1271,30 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
             </header>
             <div className="space-y-3 p-3.5 sm:p-5 flex-1 min-h-0 overflow-y-auto">
               {rejectError && (
-                <div className="p-3 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded-xl text-xs text-red-600 dark:text-red-400 font-semibold flex items-start gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{rejectError}</span>
+                <div className="p-3 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded-xl text-xs text-red-600 dark:text-red-400 font-semibold space-y-2.5">
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{rejectError}</span>
+                  </div>
+                  {rejectConflict && (
+                    <div className="pl-6">
+                      <button
+                        type="button"
+                        onClick={() => handleReloadLatestForConflict('REJECT')}
+                        disabled={isSyncingVersion || isProcessing}
+                        className="min-h-[44px] sm:min-h-[36px] px-3.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 text-xs font-bold hover:bg-red-100/70 dark:hover:bg-red-900/40 inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isSyncingVersion ? 'animate-spin' : ''}`} />
+                        <span>Tải bản mới nhất</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+              {syncNotice && !rejectError && (
+                <div className="p-3 bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/50 rounded-xl text-xs text-emerald-700 dark:text-emerald-300 font-semibold flex items-start gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{syncNotice}</span>
                 </div>
               )}
               <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest block">Lý do từ chối *</label>

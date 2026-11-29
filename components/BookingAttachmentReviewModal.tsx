@@ -555,12 +555,20 @@ export const BookingAttachmentReviewModal: React.FC<BookingAttachmentReviewModal
             const thumbHref = getAttachmentActionUrl(item.url);
 
             return (
-              <button
+              <div
                 key={`${item.id}_${idx}`}
-                type="button"
+                role="button"
+                tabIndex={0}
                 onClick={() => {
                   setActiveIndex(idx);
                   setMobilePlaylistOpen(false);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setActiveIndex(idx);
+                    setMobilePlaylistOpen(false);
+                  }
                 }}
                 className={`w-full text-left flex items-center gap-2.5 p-2 min-h-[52px] rounded-lg border transition-colors cursor-pointer ${
                   isSelected
@@ -575,6 +583,7 @@ export const BookingAttachmentReviewModal: React.FC<BookingAttachmentReviewModal
                       alt={item.name}
                       className="w-10 h-10 object-cover rounded-md"
                       allowDirectOpen={false}
+                      interactiveErrorActions={false}
                     />
                   </div>
                 ) : (
@@ -611,7 +620,7 @@ export const BookingAttachmentReviewModal: React.FC<BookingAttachmentReviewModal
                     </div>
                   )}
                 </div>
-              </button>
+              </div>
             );
           })
         )}

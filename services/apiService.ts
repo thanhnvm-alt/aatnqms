@@ -64,6 +64,14 @@ export function sanitizeHttpErrorText(rawText: string, status: number, fallback?
   return text.length > 220 ? `${text.slice(0, 220)}...` : text;
 }
 
+export function isOptimisticLockConflictError(err: unknown): boolean {
+  if (!err) return false;
+  const anyErr = err as any;
+  if (Number(anyErr?.status) === 409 || Number(anyErr?.statusCode) === 409) return true;
+  const msg = String(anyErr?.message || err || '').toLowerCase();
+  return msg.includes('optimistic lock') || msg.includes('xung đột dữ liệu') || msg.includes('(409)');
+}
+
 async function apiFetch(url: string, options: RequestInit = {}, retries: number = 2): Promise<any> {
   const headers = {
     ...getAuthHeaders(),
@@ -398,9 +406,12 @@ export const fetchInspectionsProjects = async (filters: any = {}): Promise<{ ma_
   return apiFetch(`/api/inspections/projects${qs ? `?${qs}` : ''}`);
 };
 
-export const fetchInspectionById = async (id: string): Promise<Inspection | null> => {
-  const res = await apiFetch(`/api/inspections/${id}`).catch(async () => {
-    const listRes = await apiFetch(`/api/inspections?search=${encodeURIComponent(id)}`);
+export const fetchInspectionById = async (id: string, options?: { noCache?: boolean }): Promise<Inspection | null> => {
+  const cleanId = encodeURIComponent(id);
+  const qs = options?.noCache ? `?_t=${Date.now()}` : '';
+  const fetchInit: RequestInit = options?.noCache ? { cache: 'no-store' } : {};
+  const res = await apiFetch(`/api/inspections/${cleanId}${qs}`, fetchInit).catch(async () => {
+    const listRes = await apiFetch(`/api/inspections?search=${cleanId}`);
     const items = Array.isArray(listRes) ? listRes : (listRes?.data || listRes?.items || []);
     return items[0] || null;
   });

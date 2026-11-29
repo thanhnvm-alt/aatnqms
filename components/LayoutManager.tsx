@@ -19,7 +19,7 @@ import {
     Maximize2,
     Flag
 } from 'lucide-react';
-import { fetchInspectionById, saveInspectionToSheet, fetchUsers, saveLayoutPin } from '../services/apiService';
+import { fetchInspectionById, saveInspectionToSheet, fetchUsers, saveLayoutPin, isOptimisticLockConflictError } from '../services/apiService';
 import { ImageEditorModal } from './ImageEditorModal';
 import { ConfirmDialog } from '../src/components/qms';
 
@@ -135,7 +135,7 @@ export const LayoutManager: React.FC<LayoutManagerProps> = ({
         setSelectedPin(pin);
         setIsLoadingQuickDetail(true);
         try {
-            const data = await fetchInspectionById(pin.inspection_id);
+            const data = await fetchInspectionById(pin.inspection_id, { noCache: true });
             setQuickDetail(data);
         } catch (e) {
             console.error("Failed to load quick detail", e);
@@ -153,16 +153,31 @@ export const LayoutManager: React.FC<LayoutManagerProps> = ({
         }
     }, [initialFocusedPinId, pins]);
 
+    const refreshQuickDetailOnConflict = async (id: string, err: unknown, fallbackMsg: string) => {
+        if (isOptimisticLockConflictError(err)) {
+            try {
+                const latest = await fetchInspectionById(id, { noCache: true });
+                if (latest) setQuickDetail(latest);
+            } catch {
+                // ignore refresh failure
+            }
+            alert('Hồ sơ vừa được người dùng khác cập nhật. Hệ thống đã tải lại phiên bản mới nhất, vui lòng thao tác lại.');
+            return;
+        }
+        alert(fallbackMsg);
+    };
+
     const handleQuickStatusUpdate = async (newStatus: InspectionStatus) => {
         if (!quickDetail) return;
         setIsUpdating(true);
         try {
             const updated = { ...quickDetail, status: newStatus, updatedAt: new Date().toISOString() };
-            await saveInspectionToSheet(updated);
-            setQuickDetail(updated);
-            setPins(prev => prev.map(p => p.inspection_id === quickDetail.id ? { ...p, status: newStatus } : p));
+            const saveRes = await saveInspectionToSheet(updated);
+            const savedRecord = saveRes?.inspection ? { ...updated, ...saveRes.inspection } : updated;
+            setQuickDetail(savedRecord);
+            setPins(prev => prev.map(p => p.inspection_id === quickDetail.id ? { ...p, status: savedRecord.status || newStatus } : p));
         } catch (e) {
-            alert("Lỗi cập nhật trạng thái");
+            await refreshQuickDetailOnConflict(quickDetail.id, e, "Lỗi cập nhật trạng thái");
         } finally {
             setIsUpdating(false);
         }
@@ -185,11 +200,12 @@ export const LayoutManager: React.FC<LayoutManagerProps> = ({
                 comments: [...(quickDetail.comments || []), comment],
                 updatedAt: new Date().toISOString()
             };
-            await saveInspectionToSheet(updated);
-            setQuickDetail(updated);
+            const saveRes = await saveInspectionToSheet(updated);
+            const savedRecord = saveRes?.inspection ? { ...updated, ...saveRes.inspection } : updated;
+            setQuickDetail(savedRecord);
             setNewComment('');
         } catch (e: any) {
-            alert(`Lỗi gửi tin nhắn: ${e.message || "Lỗi kết nối"}`);
+            await refreshQuickDetailOnConflict(quickDetail.id, e, `Lỗi gửi tin nhắn: ${e.message || "Lỗi kết nối"}`);
         } finally {
             setIsUpdating(false);
         }
@@ -210,10 +226,11 @@ export const LayoutManager: React.FC<LayoutManagerProps> = ({
                 images: [...(quickDetail.images || []), ...processed],
                 updatedAt: new Date().toISOString()
             };
-            await saveInspectionToSheet(updated);
-            setQuickDetail(updated);
+            const saveRes = await saveInspectionToSheet(updated);
+            const savedRecord = saveRes?.inspection ? { ...updated, ...saveRes.inspection } : updated;
+            setQuickDetail(savedRecord);
         } catch (err) {
-            alert("Lỗi khi thêm ảnh nhanh.");
+            await refreshQuickDetailOnConflict(quickDetail.id, err, "Lỗi khi thêm ảnh nhanh.");
         } finally {
             setIsUpdating(false);
             e.target.value = '';
@@ -234,10 +251,11 @@ export const LayoutManager: React.FC<LayoutManagerProps> = ({
                 images: quickDetail.images?.filter((_, i) => i !== idx),
                 updatedAt: new Date().toISOString()
             };
-            await saveInspectionToSheet(updated);
-            setQuickDetail(updated);
+            const saveRes = await saveInspectionToSheet(updated);
+            const savedRecord = saveRes?.inspection ? { ...updated, ...saveRes.inspection } : updated;
+            setQuickDetail(savedRecord);
         } catch (err) {
-            alert("Lỗi khi xóa ảnh.");
+            await refreshQuickDetailOnConflict(quickDetail.id, err, "Lỗi khi xóa ảnh.");
         } finally {
             setIsUpdating(false);
         }
@@ -252,11 +270,12 @@ export const LayoutManager: React.FC<LayoutManagerProps> = ({
                 responsiblePerson: targetUser.name,
                 updatedAt: new Date().toISOString()
             };
-            await saveInspectionToSheet(updated);
-            setQuickDetail(updated);
+            const saveRes = await saveInspectionToSheet(updated);
+            const savedRecord = saveRes?.inspection ? { ...updated, ...saveRes.inspection } : updated;
+            setQuickDetail(savedRecord);
             setIsUserSelectorOpen(false);
         } catch (e) {
-            alert("Lỗi phân công nhân sự");
+            await refreshQuickDetailOnConflict(quickDetail.id, e, "Lỗi phân công nhân sự");
         } finally {
             setIsUpdating(false);
         }
@@ -826,8 +845,12 @@ export const LayoutManager: React.FC<LayoutManagerProps> = ({
                         const newImages = [...(quickDetail.images || [])];
                         newImages[idx] = updated;
                         const final = { ...quickDetail, images: newImages, updatedAt: new Date().toISOString() };
-                        await saveInspectionToSheet(final);
-                        setQuickDetail(final);
+                        try {
+                            const saveRes = await saveInspectionToSheet(final);
+                            setQuickDetail(saveRes?.inspection ? { ...final, ...saveRes.inspection } : final);
+                        } catch (err) {
+                            await refreshQuickDetailOnConflict(quickDetail.id, err, "Lỗi khi lưu chỉnh sửa ảnh.");
+                        }
                     }} 
                     onClose={() => setLightbox(null)} 
                     readOnly={false} 

@@ -13,7 +13,8 @@ interface InspectionDetailProps {
   onBack: () => void;
   onEdit: (id: string) => void;
   onDelete: (id: string) => void;
-  onApprove?: (id: string, signature: string) => Promise<void>;
+  onApprove?: (id: string, signature: string, extraInfo?: any) => Promise<void>;
+  onInspectionSync?: (latest: Inspection) => void;
   onPostComment?: (id: string, comment: NCRComment) => Promise<void>;
   workshops?: Workshop[];
 }
@@ -22,7 +23,7 @@ import { SignaturePad } from './SignaturePad';
 import { } from '../src/utils';
 import { Send, Camera, MessageSquare, Image as ImageIcon } from 'lucide-react';
 
-export const InspectionDetailStepVecni: React.FC<InspectionDetailProps> = ({ inspection, user, onBack, onEdit, onDelete, onApprove, onPostComment }) => {
+export const InspectionDetailStepVecni: React.FC<InspectionDetailProps> = ({ inspection, user, onBack, onEdit, onDelete, onApprove, onInspectionSync, onPostComment }) => {
   const isGuest = user.role === 'GUEST';
   const canModify = !isGuest && canUserModifyInspection(inspection, user);
   const isApproved = ['APPROVED', 'LOCKED', 'COMPLETED'].includes(String(inspection.status || '').toUpperCase());
@@ -171,7 +172,7 @@ export const InspectionDetailStepVecni: React.FC<InspectionDetailProps> = ({ ins
                 </div>
             ))}
         </div>
-        <TwoTierApproval inspection={inspection} user={user} onApprove={onApprove!} />
+        <TwoTierApproval inspection={inspection} user={user} onApprove={onApprove!} onInspectionSync={onInspectionSync} />
 
         {/* --- DISCUSSION SECTION --- */}
         <section className="bg-white dark:bg-slate-900 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm overflow-hidden flex flex-col mb-10">

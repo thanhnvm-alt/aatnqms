@@ -28,6 +28,7 @@ interface InspectionDetailProps {
   onEdit: (id: string) => void;
   onDelete: (id: string) => void;
   onApprove?: (id: string, signature: string, extraInfo?: any) => Promise<void>;
+  onInspectionSync?: (latest: Inspection) => void;
   onPostComment?: (id: string, comment: NCRComment) => Promise<void>;
   onViewInspection?: (id: string) => void;
   workshops?: Workshop[];
@@ -35,7 +36,7 @@ interface InspectionDetailProps {
 
 
 export const InspectionDetailSQC_BTP: React.FC<InspectionDetailProps> = ({ 
-  inspection, user, onBack, onEdit, onDelete, onApprove, onPostComment, onViewInspection, workshops = [] 
+  inspection, user, onBack, onEdit, onDelete, onApprove, onInspectionSync, onPostComment, onViewInspection, workshops = [] 
 }) => {
   const [expandedMaterial, setExpandedMaterial] = useState<string | null>(null);
   const [lightboxState, setLightboxState] = useState<{ images: string[]; index: number; context?: string } | null>(null);
@@ -306,9 +307,9 @@ export const InspectionDetailSQC_BTP: React.FC<InspectionDetailProps> = ({
                     <p className="text-[10px] font-black text-slate-400 dark:text-slate-500 uppercase tracking-widest flex items-center gap-1.5"><ImageIcon className="w-3.5 h-3.5 text-blue-500 dark:text-blue-400"/> Ảnh Giao Nhận ({deliveryNoteImages.length})</p>
                     <div className="flex gap-2 overflow-x-auto pb-1 no-scrollbar">
                         {deliveryNoteImages.map((img, idx) => (
-                            <button type="button" key={idx} onClick={() => setLightboxState({ images: deliveryNoteImages, index: idx })} className="shrink-0 rounded-xl cursor-zoom-in transition-transform hover:scale-105">
+                            <div role="button" tabIndex={0} key={idx} onClick={() => setLightboxState({ images: deliveryNoteImages, index: idx })} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setLightboxState({ images: deliveryNoteImages, index: idx }); } }} className="shrink-0 rounded-xl cursor-zoom-in transition-transform hover:scale-105">
                                 <ProxyImage src={img} alt="Ảnh giao nhận" className="w-20 h-20 rounded-xl" />
-                            </button>
+                            </div>
                         ))}
                     </div>
                 </div>
@@ -318,9 +319,9 @@ export const InspectionDetailSQC_BTP: React.FC<InspectionDetailProps> = ({
                     <p className="text-[10px] font-black text-slate-400 dark:text-slate-500 uppercase tracking-widest flex items-center gap-1.5"><FileText className="w-3.5 h-3.5 text-emerald-500"/> Báo cáo NCC ({reportImages.length})</p>
                     <div className="flex gap-2 overflow-x-auto pb-1 no-scrollbar">
                         {reportImages.map((img, idx) => (
-                            <button type="button" key={idx} onClick={() => setLightboxState({ images: reportImages, index: idx })} className="shrink-0 rounded-xl cursor-zoom-in transition-transform hover:scale-105">
+                            <div role="button" tabIndex={0} key={idx} onClick={() => setLightboxState({ images: reportImages, index: idx })} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setLightboxState({ images: reportImages, index: idx }); } }} className="shrink-0 rounded-xl cursor-zoom-in transition-transform hover:scale-105">
                                 <ProxyImage src={img} alt="Ảnh báo cáo" className="w-20 h-20 rounded-xl" />
-                            </button>
+                            </div>
                         ))}
                     </div>
                 </div>
@@ -366,9 +367,9 @@ export const InspectionDetailSQC_BTP: React.FC<InspectionDetailProps> = ({
                                             {item.images && item.images.length > 0 && (
                                                 <div className="flex gap-2 mt-2 overflow-x-auto no-scrollbar">
                                                     {item.images.map((img, i) => (
-                                                        <button type="button" key={i} className="cursor-zoom-in shrink-0 rounded-xl" onClick={() => setLightboxState({ images: item.images!, index: i })}>
+                                                        <div role="button" tabIndex={0} key={i} className="cursor-zoom-in shrink-0 rounded-xl" onClick={() => setLightboxState({ images: item.images!, index: i })} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setLightboxState({ images: item.images!, index: i }); } }}>
                                                             <ProxyImage src={img} alt={`Ảnh item ${item.label}`} className="w-16 h-16 rounded-xl shadow-sm" />
-                                                        </button>
+                                                        </div>
                                                     ))}
                                                 </div>
                                             )}
@@ -427,7 +428,7 @@ export const InspectionDetailSQC_BTP: React.FC<InspectionDetailProps> = ({
             </section>
         )}
 
-        <TwoTierApproval inspection={inspection} user={user} onApprove={onApprove!} />
+        <TwoTierApproval inspection={inspection} user={user} onApprove={onApprove!} onInspectionSync={onInspectionSync} />
 
         {/* --- DISCUSSION SECTION --- */}
         <section className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-700 shadow-sm overflow-hidden flex flex-col mb-10">
@@ -448,9 +449,9 @@ export const InspectionDetailSQC_BTP: React.FC<InspectionDetailProps> = ({
                             {comment.attachments && comment.attachments.length > 0 && (
                                 <div className="flex gap-3 flex-wrap pt-2">
                                     {comment.attachments.map((img, i) => (
-                                        <button type="button" key={i} className="cursor-zoom-in rounded-2xl" onClick={() => setLightboxState({ images: comment.attachments!, index: i })}>
+                                        <div role="button" tabIndex={0} key={i} className="cursor-zoom-in rounded-2xl" onClick={() => setLightboxState({ images: comment.attachments!, index: i })} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setLightboxState({ images: comment.attachments!, index: i }); } }}>
                                             <ProxyImage src={img} alt="Ảnh đính kèm comment" className="w-20 h-20 rounded-2xl shadow-sm" />
-                                        </button>
+                                        </div>
                                     ))}
                                 </div>
                             )}
@@ -464,9 +465,9 @@ export const InspectionDetailSQC_BTP: React.FC<InspectionDetailProps> = ({
                     <div className="flex gap-3 overflow-x-auto no-scrollbar pt-2 pb-1 pr-2">
                         {commentAttachments.map((img, idx) => (
                             <div key={idx} className="relative w-20 h-20 shrink-0 group">
-                                <button type="button" className="cursor-pointer rounded-2xl block" onClick={() => setLightboxState({ images: commentAttachments, index: idx, context: 'PENDING_COMMENT' })}>
+                                <div role="button" tabIndex={0} className="cursor-pointer rounded-2xl block" onClick={() => setLightboxState({ images: commentAttachments, index: idx, context: 'PENDING_COMMENT' })} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setLightboxState({ images: commentAttachments, index: idx, context: 'PENDING_COMMENT' }); } }}>
                                     <ProxyImage src={img} alt="Ảnh đính kèm" className="w-20 h-20 rounded-2xl shadow-lg border-2 border-blue-200 dark:border-slate-700" />
-                                </button>
+                                </div>
                                 <button type="button" onClick={() => setCommentAttachments(prev => prev.filter((_, i) => i !== idx))} className="absolute -top-2 -right-2 bg-red-600 text-white w-7 h-7 flex items-center justify-center rounded-full shadow-xl active:scale-90 transition-all border-2 border-white dark:border-slate-900" aria-label="Xóa ảnh"><X className="w-3.5 h-3.5"/></button>
                             </div>
                         ))}

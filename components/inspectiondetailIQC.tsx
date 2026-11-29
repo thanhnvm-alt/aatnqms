@@ -19,6 +19,7 @@ interface InspectionDetailProps {
   onEdit: (id: string) => void;
   onDelete: (id: string) => void;
   onApprove?: (id: string, signature: string, extraInfo?: any) => Promise<void>;
+  onInspectionSync?: (latest: Inspection) => void;
   onPostComment?: (id: string, comment: NCRComment) => Promise<void>;
 }
 
@@ -27,7 +28,7 @@ import { getProxyImageUrl } from '../src/utils';
 import { TwoTierApproval } from './TwoTierApproval';
 import QRCode from 'qrcode';
 
-export const InspectionDetailIQC: React.FC<InspectionDetailProps> = ({ inspection, user, onBack, onEdit, onDelete, onApprove, onPostComment }) => {
+export const InspectionDetailIQC: React.FC<InspectionDetailProps> = ({ inspection, user, onBack, onEdit, onDelete, onApprove, onInspectionSync, onPostComment }) => {
   const [expandedMaterial, setExpandedMaterial] = useState<string | null>(null);
   const [lightboxState, setLightboxState] = useState<{ images: string[]; index: number; context?: any } | null>(null);
   const [newComment, setNewComment] = useState('');
@@ -360,7 +361,7 @@ export const InspectionDetailIQC: React.FC<InspectionDetailProps> = ({ inspectio
             })}
         </div>
 
-        <TwoTierApproval inspection={inspection} user={user} onApprove={onApprove!} />
+        <TwoTierApproval inspection={inspection} user={user} onApprove={onApprove!} onInspectionSync={onInspectionSync} />
 
         <section className="bg-white dark:bg-slate-900 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm overflow-hidden flex flex-col mb-10">
             <div className="p-4 border-b border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 flex items-center gap-2">

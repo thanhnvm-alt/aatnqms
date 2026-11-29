@@ -718,9 +718,9 @@ export const InspectionFormSQC_TP: React.FC<InspectionFormProps> = ({ initialDat
                         <div className="flex gap-2 overflow-x-auto no-scrollbar min-h-[48px] pt-1.5 pr-1.5">
                             {formData.deliveryNoteImages?.map((img, i) => (
                                 <div key={i} className="relative group shrink-0">
-                                    <button type="button" className="cursor-zoom-in block rounded overflow-hidden" onClick={() => setEditorState({ images: formData.deliveryNoteImages!, index: i, context: { type: 'DELIVERY' } })}>
+                                    <div role="button" tabIndex={0} className="cursor-zoom-in block rounded overflow-hidden" onClick={() => setEditorState({ images: formData.deliveryNoteImages!, index: i, context: { type: 'DELIVERY' } })} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setEditorState({ images: formData.deliveryNoteImages!, index: i, context: { type: 'DELIVERY' } }); } }}>
                                         <ProxyImage src={img} alt="Phiếu giao hàng" className="w-12 h-12 rounded border border-slate-200 dark:border-slate-700 object-cover shadow-sm" />
-                                    </button>
+                                    </div>
                                     <button
                                         onClick={() => setFormData(prev => ({ ...prev, deliveryNoteImages: prev.deliveryNoteImages?.filter((_, idx) => idx !== i) }))}
                                         className="absolute -top-1.5 -right-1.5 w-6 h-6 flex items-center justify-center bg-red-500 text-white rounded-full opacity-100 lg:opacity-0 lg:group-hover:opacity-100 transition-opacity shadow-sm"
@@ -738,9 +738,9 @@ export const InspectionFormSQC_TP: React.FC<InspectionFormProps> = ({ initialDat
                         <div className="flex gap-2 overflow-x-auto no-scrollbar min-h-[48px] pt-1.5 pr-1.5">
                             {formData.reportImages?.map((img, i) => (
                                 <div key={i} className="relative group shrink-0">
-                                    <button type="button" className="cursor-zoom-in block rounded overflow-hidden" onClick={() => setEditorState({ images: formData.reportImages!, index: i, context: { type: 'REPORT' } })}>
+                                    <div role="button" tabIndex={0} className="cursor-zoom-in block rounded overflow-hidden" onClick={() => setEditorState({ images: formData.reportImages!, index: i, context: { type: 'REPORT' } })} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setEditorState({ images: formData.reportImages!, index: i, context: { type: 'REPORT' } }); } }}>
                                         <ProxyImage src={img} alt="Báo cáo NCC" className="w-12 h-12 rounded border border-slate-200 dark:border-slate-700 object-cover shadow-sm" />
-                                    </button>
+                                    </div>
                                     <button
                                         onClick={() => setFormData(prev => ({ ...prev, reportImages: prev.reportImages?.filter((_, idx) => idx !== i) }))}
                                         className="absolute -top-1.5 -right-1.5 w-6 h-6 flex items-center justify-center bg-red-500 text-white rounded-full opacity-100 lg:opacity-0 lg:group-hover:opacity-100 transition-opacity shadow-sm"
@@ -765,9 +765,9 @@ export const InspectionFormSQC_TP: React.FC<InspectionFormProps> = ({ initialDat
                     <div className="flex gap-2 overflow-x-auto no-scrollbar min-h-[48px] pt-1.5 pr-1.5">
                         {formData.drawingImages?.map((img, i) => (
                             <div key={i} className="relative group shrink-0">
-                                <button type="button" className="cursor-zoom-in block rounded overflow-hidden" onClick={() => setEditorState({ images: formData.drawingImages!, index: i, context: { type: 'DRAWING' } })}>
+                                <div role="button" tabIndex={0} className="cursor-zoom-in block rounded overflow-hidden" onClick={() => setEditorState({ images: formData.drawingImages!, index: i, context: { type: 'DRAWING' } })} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setEditorState({ images: formData.drawingImages!, index: i, context: { type: 'DRAWING' } }); } }}>
                                     <ProxyImage src={img} alt="Bản vẽ" className="w-12 h-12 rounded border border-slate-200 dark:border-slate-700 object-cover" />
-                                </button>
+                                </div>
                                 <button
                                     onClick={() => setFormData(prev => ({ ...prev, drawingImages: prev.drawingImages?.filter((_, idx) => idx !== i) }))}
                                     className="absolute -top-1.5 -right-1.5 w-6 h-6 flex items-center justify-center bg-red-500 text-white rounded-full opacity-100 lg:opacity-0 lg:group-hover:opacity-100 transition-opacity shadow-sm"
@@ -982,9 +982,9 @@ export const InspectionFormSQC_TP: React.FC<InspectionFormProps> = ({ initialDat
                                                     <div className="flex gap-2 overflow-x-auto no-scrollbar min-h-[36px] pt-1.5 pr-1.5">
                                                         {(item.images || []).map((img, i) => (
                                                             <div key={i} className="relative group shrink-0">
-                                                                <button type="button" className="cursor-zoom-in block rounded overflow-hidden" onClick={() => setEditorState({ images: item.images || [], index: i, context: { type: 'ITEM', matIdx, itemIdx } })}>
+                                                                <div role="button" tabIndex={0} className="cursor-zoom-in block rounded overflow-hidden" onClick={() => setEditorState({ images: item.images || [], index: i, context: { type: 'ITEM', matIdx, itemIdx } })} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setEditorState({ images: item.images || [], index: i, context: { type: 'ITEM', matIdx, itemIdx } }); } }}>
                                                                     <ProxyImage src={img} alt="Ảnh item" className="w-12 h-12 rounded border border-slate-200 dark:border-slate-700 object-cover shadow-sm" />
-                                                                </button>
+                                                                </div>
                                                                 <button type="button" onClick={() => {
                                                                     const nextMats = [...(formData.materials || [])];
                                                                     const nextItems = [...(nextMats[matIdx].items || [])];

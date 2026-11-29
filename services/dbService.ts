@@ -1918,6 +1918,16 @@ export async function syncMissingInspectionsFromForms(): Promise<{ inserted: num
   let inserted = 0;
   let updated = 0;
   const hasCacheCols = await hasInspectionExportCacheColumns();
+  const hasInspVersion = await query(
+    `SELECT COUNT(*)::int AS cnt
+     FROM information_schema.columns
+     WHERE table_schema = $1
+       AND table_name = 'inspections'
+       AND column_name = 'version'`,
+    [SCHEMA.replace(/"/g, '')]
+  )
+    .then((r) => Number(r.rows[0]?.cnt || 0) >= 1)
+    .catch(() => false);
 
   for (const table of ALL_FORM_TABLES) {
     try {
@@ -1956,10 +1966,18 @@ export async function syncMissingInspectionsFromForms(): Promise<{ inserted: num
           checkItems
         );
 
+        const resolvedFormVer =
+          row.version !== undefined && row.version !== null && Number.isFinite(Number(row.version))
+            ? Number(row.version)
+            : extraData.version !== undefined && extraData.version !== null && Number.isFinite(Number(extraData.version))
+            ? Number(extraData.version)
+            : 1;
+
         const cols = [
           'id', 'created_at', 'updated_at', 'created_by', 'ma_ct', 'ten_ct', 'ma_nha_may', 'ten_hang_muc',
           'workshop', 'status', 'type', 'score', 'headcode', 'stage', 'sub_stage',
           'inspected_qty', 'passed_qty', 'failed_qty', 'so_luong_ipo', 'priority', 'date', 'po_number',
+          ...(hasInspVersion ? ['version'] : []),
           ...(hasCacheCols ? ['export_summary', 'export_unit'] : []),
         ];
         const vals: any[] = [
@@ -1985,6 +2003,7 @@ export async function syncMissingInspectionsFromForms(): Promise<{ inserted: num
           row.priority || extraData.priority || null,
           rawDateTs ?? createdTs,
           poNum,
+          ...(hasInspVersion ? [resolvedFormVer] : []),
           ...(hasCacheCols ? [exportFields.exportSummary, exportFields.exportUnit] : []),
         ];
         const placeholders = vals.map((_, i) => `$${i + 1}`).join(', ');
@@ -2167,9 +2186,17 @@ function hydrateFormRowToInspection(row: any, defaultType: string = 'SQC_BTP'): 
   const prNum = row.pr_number || extraData.pr_number || extraData.prNumber || undefined;
   const poNum = row.po_number || extraData.po_number || extraData.poNumber || undefined;
 
+  const resolvedVersion =
+    row.version !== undefined && row.version !== null && Number.isFinite(Number(row.version))
+      ? Number(row.version)
+      : extraData.version !== undefined && extraData.version !== null && Number.isFinite(Number(extraData.version))
+      ? Number(extraData.version)
+      : 1;
+
   return {
     ...extraData,
     id: row.id,
+    version: resolvedVersion,
     type: row.type || extraData.type || defaultType,
     ma_ct: row.ma_ct || extraData.ma_ct || poNum || '',
     ten_ct: row.ten_ct || extraData.ten_ct || '',
