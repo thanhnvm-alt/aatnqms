@@ -28,6 +28,42 @@ const getAuthHeaders = (): Record<string, string> => {
   }
 };
 
+export function sanitizeHttpErrorText(rawText: string, status: number, fallback?: string): string {
+  const text = String(rawText || '').trim();
+  const lower = text.toLowerCase();
+  const looksLikeHtml =
+    lower.includes('<!doctype') ||
+    lower.includes('<html') ||
+    lower.includes('<!--[if') ||
+    lower.includes('<head>') ||
+    lower.includes('<body');
+
+  if (looksLikeHtml) {
+    if (status === 502 || status === 503 || status === 504) {
+      return `Máy chủ hoặc cổng kết nối tạm thời gián đoạn (HTTP ${status}). Vui lòng thử lại sau ít phút.`;
+    }
+    if (status === 413) {
+      return 'Kích thước tệp tải lên vượt quá giới hạn cho phép của máy chủ.';
+    }
+    if (status === 507) {
+      return 'Thư mục Google Drive hệ thống đã chạm giới hạn lưu trữ. Vui lòng liên hệ quản trị viên.';
+    }
+    return fallback || `Máy chủ trả về phản hồi không hợp lệ (HTTP ${status}). Vui lòng thử lại.`;
+  }
+
+  if (!text) return fallback || `Yêu cầu thất bại (HTTP ${status})`;
+  if (text.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed?.error) return String(parsed.error);
+      if (parsed?.message) return String(parsed.message);
+    } catch {
+      // Not raw JSON
+    }
+  }
+  return text.length > 220 ? `${text.slice(0, 220)}...` : text;
+}
+
 async function apiFetch(url: string, options: RequestInit = {}, retries: number = 2): Promise<any> {
   const headers = {
     ...getAuthHeaders(),
@@ -56,14 +92,10 @@ async function apiFetch(url: string, options: RequestInit = {}, retries: number 
       let errorMsg = `Request failed with status ${response.status}`;
       if (contentType.includes('application/json')) {
         const errorData = await response.json().catch(() => ({ error: 'Unknown error' }));
-        errorMsg = errorData.error || errorData.message || errorMsg;
+        errorMsg = sanitizeHttpErrorText(String(errorData.error || errorData.message || ''), response.status, errorMsg);
       } else {
         const text = await response.text().catch(() => '');
-        if (text.includes('<!doctype') || text.includes('<html')) {
-          errorMsg = `Server error (${response.status}): Endpoint returned HTML page instead of JSON`;
-        } else if (text) {
-          errorMsg = `Server error (${response.status}): ${text.substring(0, 120)}`;
-        }
+        errorMsg = sanitizeHttpErrorText(text, response.status, errorMsg);
       }
 
       if (response.status === 401) {
@@ -89,8 +121,13 @@ async function apiFetch(url: string, options: RequestInit = {}, retries: number 
 
     if (!contentType.includes('application/json')) {
       const text = await response.text();
-      if (text.includes('<!doctype') || text.includes('<html')) {
-        const msg = `API returned HTML document instead of JSON (URL: ${url}). Check server route or login state.`;
+      const lower = text.trim().toLowerCase();
+      if (lower.includes('<!doctype') || lower.includes('<html') || lower.includes('<!--[if')) {
+        const msg = sanitizeHttpErrorText(
+          text,
+          response.status || 502,
+          `API returned HTML document instead of JSON (URL: ${url}).`
+        );
         if (!url.includes('/api/system/audit-errors')) {
           void fetch('/api/system/audit-errors', {
             method: 'POST',
@@ -375,22 +412,22 @@ export const fetchPublicInspectionById = async (id: string): Promise<Inspection 
   return res?.inspection || res?.data || res || null;
 };
 
-const inferUploadMetaFromPath = (path: string): { type: string; role: string } => {
+export const inferUploadMetaFromPath = (path: string): { type: string; role: string } => {
   const lower = path.toLowerCase();
-  if (lower.endsWith('.signature') || lower === 'signature') return { type: 'SIGNATURE', role: 'SIGNATURE_QC' };
-  if (lower.includes('managersignature')) return { type: 'SIGNATURE', role: 'SIGNATURE_MANAGER' };
-  if (lower.includes('teamleadsignature')) return { type: 'SIGNATURE', role: 'SIGNATURE_TEAMLEAD' };
-  if (lower.includes('productionsignature')) return { type: 'SIGNATURE', role: 'SIGNATURE_PRODUCTION' };
-  if (lower.includes('pmsignature')) return { type: 'SIGNATURE', role: 'SIGNATURE_PM' };
-  if (lower.includes('receiversignature')) return { type: 'SIGNATURE', role: 'SIGNATURE_RECEIVER' };
+  if (lower.endsWith('.signature') || lower === 'signature') return { type: 'INSPECTION', role: 'SIGNATURE_QC' };
+  if (lower.includes('managersignature')) return { type: 'INSPECTION', role: 'SIGNATURE_MANAGER' };
+  if (lower.includes('teamleadsignature')) return { type: 'INSPECTION', role: 'SIGNATURE_TEAMLEAD' };
+  if (lower.includes('productionsignature')) return { type: 'INSPECTION', role: 'SIGNATURE_PRODUCTION' };
+  if (lower.includes('pmsignature')) return { type: 'INSPECTION', role: 'SIGNATURE_PM' };
+  if (lower.includes('receiversignature')) return { type: 'INSPECTION', role: 'SIGNATURE_RECEIVER' };
   if (lower.includes('imagesbefore')) return { type: 'NCR', role: 'NCR_BEFORE' };
   if (lower.includes('imagesafter')) return { type: 'NCR', role: 'NCR_AFTER' };
-  if (lower.includes('deliverynoteimages')) return { type: 'INSPECTION_IMAGE', role: 'DELIVERY' };
-  if (lower.includes('reportimages')) return { type: 'INSPECTION_IMAGE', role: 'REPORT' };
-  if (lower.includes('drawingimages')) return { type: 'INSPECTION_IMAGE', role: 'DRAWING' };
-  if (lower.includes('materials')) return { type: 'INSPECTION_IMAGE', role: lower.includes('items') ? 'ITEM' : 'MATERIAL' };
-  if (lower.includes('items')) return { type: 'INSPECTION_IMAGE', role: 'ITEM' };
-  return { type: 'INSPECTION_IMAGE', role: 'MAIN' };
+  if (lower.includes('deliverynoteimages')) return { type: 'INSPECTION', role: 'DELIVERY' };
+  if (lower.includes('reportimages')) return { type: 'INSPECTION', role: 'REPORT' };
+  if (lower.includes('drawingimages')) return { type: 'INSPECTION', role: 'DRAWING' };
+  if (lower.includes('materials')) return { type: 'INSPECTION', role: lower.includes('items') ? 'ITEM' : 'MATERIAL' };
+  if (lower.includes('items')) return { type: 'INSPECTION', role: 'ITEM' };
+  return { type: 'INSPECTION', role: 'MAIN' };
 };
 
 export const preprocessInspectionPayloadForStorage = async (
@@ -440,8 +477,11 @@ export const preprocessInspectionPayloadForStorage = async (
 
   if (tasks.length > 0) {
     const entityId = String(cloned.id || 'new');
-    const ma_ct = String(cloned.ma_ct || '').trim() || undefined;
+    const ma_ct =
+      String(cloned.ma_ct || (cloned as any).projectCode || cloned.ma_nha_may || '').trim() ||
+      undefined;
     let completed = 0;
+    let uploadedCount = 0;
     const failures: string[] = [];
 
     await runWithConcurrency(tasks, 3, async (task) => {
@@ -454,8 +494,9 @@ export const preprocessInspectionPayloadForStorage = async (
           role: meta.role,
         });
         task.parent[task.key] = uploadedUrl;
+        uploadedCount++;
       } catch (err: any) {
-        failures.push(`${task.path}: ${err?.message || 'Lỗi tải ảnh lên Google Drive'}`);
+        failures.push(`${task.path}: ${sanitizeHttpErrorText(String(err?.message || ''), Number(err?.status || 500), 'Lỗi tải ảnh lên Google Drive')}`);
       } finally {
         completed++;
         onProgress?.(Math.round((completed / tasks.length) * 100));
@@ -463,8 +504,12 @@ export const preprocessInspectionPayloadForStorage = async (
     });
 
     if (failures.length > 0) {
+      const preservedHint =
+        uploadedCount > 0
+          ? `${uploadedCount} ảnh/chữ ký đã tải thành công vẫn được giữ lại. `
+          : 'Các ảnh/chữ ký đã tải trước đó vẫn được giữ lại. ';
       const partialErr: any = new Error(
-        `Không thể tải ${failures.length} ảnh/chữ ký lên Google Drive. Các ảnh đã tải thành công vẫn được giữ lại. Vui lòng kiểm tra kết nối và thử lại.\n${failures.slice(0, 3).join('\n')}`
+        `Không thể tải ${failures.length} ảnh/chữ ký lên Google Drive. ${preservedHint}Vui lòng kiểm tra kết nối và thử lại.\n${failures.slice(0, 3).join('\n')}`
       );
       partialErr.partialPayload = cloned;
       throw partialErr;
@@ -608,6 +653,85 @@ const UPLOAD_CONCURRENCY_LIMIT = 3;
 const AUTO_COMPRESS_MIN_BYTES = 300 * 1024;
 const AUTO_COMPRESS_TARGET_BYTES = 500 * 1024;
 const AUTO_COMPRESS_MAX_WIDTH = 1600;
+const SIGNATURE_COMPRESS_MIN_BYTES = 12 * 1024;
+const SIGNATURE_MAX_WIDTH = 420;
+const SIGNATURE_MAX_HEIGHT = 140;
+const MAX_PREUPLOAD_CACHE_ENTRIES = 60;
+
+const completedDataUriUploadCache = new Map<string, string>();
+const inflightDataUriUploadMap = new Map<string, Promise<string>>();
+
+export function isSignatureUploadMeta(meta: UploadStorageMeta): boolean {
+  const roleUpper = String(meta.role || '').toUpperCase();
+  const typeUpper = String(meta.entityType || meta.type || '').toUpperCase();
+  return roleUpper.includes('SIGNATURE') || typeUpper === 'SIGNATURE';
+}
+
+function hashStringFast(str: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${str.length}_${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
+}
+
+export function buildDataUriUploadCacheKey(dataUri: string, meta: UploadStorageMeta): string {
+  const rawType = String(meta.entityType || meta.type || 'GENERAL').trim().toUpperCase();
+  const normalizedType =
+    rawType === 'INSPECTION' || rawType === 'INSPECTION_IMAGE' || rawType === 'SIGNATURE'
+      ? 'INSPECTION'
+      : rawType;
+  const maCt = String(meta.ma_ct || '').trim().toUpperCase();
+  const role = String(meta.role || '').trim().toUpperCase();
+  const bucketScope = maCt || normalizedType;
+  return `${bucketScope}::${role}::${hashStringFast(dataUri)}`;
+}
+
+export function resetUploadCachesForTesting(): void {
+  completedDataUriUploadCache.clear();
+  inflightDataUriUploadMap.clear();
+}
+
+function setCompletedUploadCache(key: string, url: string): void {
+  if (completedDataUriUploadCache.has(key)) {
+    completedDataUriUploadCache.delete(key);
+  } else if (completedDataUriUploadCache.size >= MAX_PREUPLOAD_CACHE_ENTRIES) {
+    const oldestKey = completedDataUriUploadCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      completedDataUriUploadCache.delete(oldestKey);
+    }
+  }
+  completedDataUriUploadCache.set(key, url);
+}
+
+async function dataUriToBlob(dataUri: string): Promise<Blob> {
+  const commaIdx = dataUri.indexOf(',');
+  if (commaIdx > 0) {
+    const header = dataUri.slice(5, commaIdx);
+    const body = dataUri.slice(commaIdx + 1);
+    if (header.includes(';base64')) {
+      try {
+        const mime = header.split(';')[0] || 'application/octet-stream';
+        const binaryStr = atob(body);
+        const len = binaryStr.length;
+        const bytes = new Uint8Array(len);
+        for (let i = 0; i < len; i++) {
+          bytes[i] = binaryStr.charCodeAt(i);
+        }
+        return new Blob([bytes], { type: mime });
+      } catch {
+        // Fallback to fetch if base64 decode fails
+      }
+    }
+  }
+  const res = await fetch(dataUri);
+  return res.blob();
+}
 
 async function runWithConcurrency<T>(
   items: T[],
@@ -627,17 +751,83 @@ async function runWithConcurrency<T>(
   await Promise.all(runners);
 }
 
+async function compressSignatureBlobIfNeeded(
+  file: File | Blob,
+  filename: string,
+  origType: string
+): Promise<{ blob: Blob; filename: string; contentType: string }> {
+  if (
+    typeof window === 'undefined' ||
+    typeof document === 'undefined' ||
+    file.size <= SIGNATURE_COMPRESS_MIN_BYTES ||
+    !(origType === 'image/png' || origType === 'image/jpeg' || origType === 'image/webp')
+  ) {
+    return { blob: file, filename, contentType: origType };
+  }
+
+  try {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = (e) => reject(e);
+        el.src = objectUrl;
+      });
+      const srcW = img.naturalWidth || img.width;
+      const srcH = img.naturalHeight || img.height;
+      if (!srcW || !srcH) {
+        return { blob: file, filename, contentType: origType };
+      }
+
+      const ratio = Math.min(1, SIGNATURE_MAX_WIDTH / srcW, SIGNATURE_MAX_HEIGHT / srcH);
+      const targetW = Math.max(1, Math.round(srcW * ratio));
+      const targetH = Math.max(1, Math.round(srcH * ratio));
+
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        return { blob: file, filename, contentType: origType };
+      }
+      ctx.clearRect(0, 0, targetW, targetH);
+      ctx.drawImage(img, 0, 0, targetW, targetH);
+
+      const outBlob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/png')
+      );
+      if (outBlob && outBlob.size > 0 && outBlob.size < file.size) {
+        const baseName = filename.replace(/\.[^.]+$/, '') || `signature_${Date.now()}`;
+        return {
+          blob: outBlob,
+          filename: `${baseName}.png`,
+          contentType: 'image/png',
+        };
+      }
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  } catch {
+    // Fallback cleanly to original binary
+  }
+
+  return { blob: file, filename, contentType: origType };
+}
+
 async function compressImageBlobIfNeeded(
   file: File | Blob,
   filename: string,
   meta: UploadStorageMeta
 ): Promise<{ blob: Blob; filename: string; contentType: string }> {
   const origType = file.type || 'application/octet-stream';
-  const isSignature = String(meta.role || '').toUpperCase().startsWith('SIGNATURE') || String(meta.entityType || '').toUpperCase() === 'SIGNATURE';
+  const isSignature = isSignatureUploadMeta(meta);
+  if (isSignature) {
+    return compressSignatureBlobIfNeeded(file, filename, origType);
+  }
   const isCompressibleRaster =
     typeof window !== 'undefined' &&
     typeof document !== 'undefined' &&
-    !isSignature &&
     (origType === 'image/jpeg' || origType === 'image/jpg' || origType === 'image/png' || origType === 'image/webp') &&
     file.size > AUTO_COMPRESS_MIN_BYTES;
 
@@ -708,15 +898,128 @@ async function compressImageBlobIfNeeded(
   return { blob: file, filename, contentType: origType };
 }
 
-function isRetryableUploadError(err: any): boolean {
+export function isRetryableUploadError(err: any): boolean {
   const status = Number(err?.status || 0);
   const msg = String(err?.message || '');
-  if (status === 400 || status === 401 || status === 403 || status === 404) return false;
-  if (msg.includes('OAuth') && msg.includes('chưa cấu hình')) return false;
-  if (msg.includes('đường dẫn lưu trữ tạm')) return false;
+  if (
+    status === 400 ||
+    status === 401 ||
+    status === 403 ||
+    status === 404 ||
+    status === 409 ||
+    status === 413 ||
+    status === 422 ||
+    status === 424 ||
+    status === 507
+  ) {
+    return false;
+  }
+  const isRateLimitMsg = /rate\s*limit|tần suất/i.test(msg);
+  if (
+    !isRateLimitMsg &&
+    /file limit|storage limit|shared drive|storagequota|quota exceeded|giới hạn tối đa|giới hạn lưu trữ|chạm giới hạn|đạt giới hạn|dung lượng|oauth|chưa cấu hình|hết hạn|thu hồi|đường dẫn lưu trữ tạm/i.test(
+      msg
+    )
+  ) {
+    return false;
+  }
   if (err?.name === 'AbortError' || status === 408 || status === 429 || status >= 500) return true;
-  if (err?.name === 'TypeError' || msg.includes('Failed to fetch') || msg.includes('NetworkError') || msg.includes('Load failed')) return true;
+  if (
+    err?.name === 'TypeError' ||
+    msg.includes('Failed to fetch') ||
+    msg.includes('NetworkError') ||
+    msg.includes('Load failed')
+  ) {
+    return true;
+  }
   return false;
+}
+
+function validateUploadedDriveUrl(rawUrl: string): string {
+  const url = String(rawUrl || '').trim();
+  if (!url) throw new Error('Server không trả về URL hình ảnh sau khi tải lên Google Drive');
+  const isDriveMediaUrl =
+    url.startsWith('/api/media/image/') ||
+    url.includes('drive.google.com') ||
+    url.includes('lh3.googleusercontent.com');
+  if (url.includes('/api/storage/files/') || !isDriveMediaUrl) {
+    const warnMsg = `Cảnh báo: Máy chủ tải lên trả về đường dẫn lưu trữ tạm (${url}) thay vì Google Drive. Vui lòng cập nhật/Publish lại ứng dụng trước khi lưu ảnh.`;
+    const warnErr: any = new Error(warnMsg);
+    warnErr.status = 424;
+    throw warnErr;
+  }
+  return url;
+}
+
+async function postDirectUploadSingleAttempt(
+  uploadBlob: Blob,
+  safeFilename: string,
+  contentType: string,
+  meta: UploadStorageMeta,
+  onProgress?: (pct: number) => void
+): Promise<string | null> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), UPLOAD_TIMEOUT_MS);
+
+  try {
+    onProgress?.(25);
+    const params = new URLSearchParams({
+      filename: safeFilename,
+      entityType: meta.entityType || meta.type || 'GENERAL',
+    });
+    if (meta.entityId) params.set('entityId', String(meta.entityId));
+    if (meta.ma_ct) params.set('ma_ct', String(meta.ma_ct));
+    if (meta.role) params.set('role', String(meta.role));
+
+    const resp = await fetch(`/api/storage/upload-direct?${params.toString()}`, {
+      method: 'POST',
+      headers: {
+        ...getAuthHeaders(),
+        'Content-Type': contentType,
+      },
+      body: uploadBlob,
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+
+    if (resp.status === 404) {
+      // Older backend without /api/storage/upload-direct -> fall back transparently to 2-step Signed URL
+      return null;
+    }
+
+    const respContentType = resp.headers.get('content-type') || '';
+    if (!resp.ok) {
+      let errMsg = `Lỗi tải tệp lên Google Drive (HTTP ${resp.status})`;
+      if (respContentType.includes('application/json')) {
+        const errData = await resp.json().catch(() => ({}));
+        errMsg = sanitizeHttpErrorText(String(errData.error || errData.message || ''), resp.status, errMsg);
+      } else {
+        const text = await resp.text().catch(() => '');
+        errMsg = sanitizeHttpErrorText(text, resp.status, errMsg);
+      }
+      if (resp.status === 401 && typeof window !== 'undefined') {
+        try {
+          window.dispatchEvent(new CustomEvent('qms-auth-expired'));
+        } catch {}
+      }
+      const httpErr: any = new Error(errMsg);
+      httpErr.status = resp.status;
+      throw httpErr;
+    }
+
+    onProgress?.(100);
+    const data = await resp.json().catch(() => ({}));
+    return validateUploadedDriveUrl(String(data.url || data.accessUrl || ''));
+  } catch (err: any) {
+    clearTimeout(timeoutId);
+    if (err?.name === 'AbortError') {
+      const timeoutErr: any = new Error('Tải ảnh lên Google Drive quá thời gian chờ (90s)');
+      timeoutErr.name = 'AbortError';
+      timeoutErr.status = 408;
+      throw timeoutErr;
+    }
+    throw err;
+  }
 }
 
 async function postUploadFileSingleAttempt(
@@ -726,6 +1029,17 @@ async function postUploadFileSingleAttempt(
   meta: UploadStorageMeta,
   onProgress?: (pct: number) => void
 ): Promise<string> {
+  if (isSignatureUploadMeta(meta)) {
+    const directUrl = await postDirectUploadSingleAttempt(
+      uploadBlob,
+      safeFilename,
+      contentType,
+      meta,
+      onProgress
+    );
+    if (directUrl) return directUrl;
+  }
+
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), UPLOAD_TIMEOUT_MS);
 
@@ -762,13 +1076,17 @@ async function postUploadFileSingleAttempt(
 
     const respContentType = putResp.headers.get('content-type') || '';
     if (!putResp.ok) {
-      let errMsg = `Signed upload failed (${putResp.status})`;
+      let errMsg = `Lỗi tải tệp lên Google Drive (HTTP ${putResp.status})`;
       if (respContentType.includes('application/json')) {
         const errData = await putResp.json().catch(() => ({}));
-        errMsg = errData.error || errData.message || errMsg;
+        errMsg = sanitizeHttpErrorText(
+          String(errData.error || errData.message || ''),
+          putResp.status,
+          errMsg
+        );
       } else {
         const text = await putResp.text().catch(() => '');
-        if (text) errMsg = `Signed upload failed (${putResp.status}): ${text.slice(0, 120)}`;
+        errMsg = sanitizeHttpErrorText(text, putResp.status, errMsg);
       }
       const httpErr: any = new Error(errMsg);
       httpErr.status = putResp.status;
@@ -777,19 +1095,7 @@ async function postUploadFileSingleAttempt(
 
     onProgress?.(100);
     const data = await putResp.json().catch(() => ({}));
-    const url = String(data.url || grant.accessUrl || '').trim();
-    if (!url) throw new Error('Server không trả về URL hình ảnh sau khi tải lên Google Drive');
-    const isDriveMediaUrl =
-      url.startsWith('/api/media/image/') ||
-      url.includes('drive.google.com') ||
-      url.includes('lh3.googleusercontent.com');
-    if (url.includes('/api/storage/files/') || !isDriveMediaUrl) {
-      const warnMsg = `Cảnh báo: Máy chủ tải lên trả về đường dẫn lưu trữ tạm (${url}) thay vì Google Drive. Vui lòng cập nhật/Publish lại ứng dụng trước khi lưu ảnh.`;
-      const warnErr: any = new Error(warnMsg);
-      warnErr.status = 502;
-      throw warnErr;
-    }
-    return url;
+    return validateUploadedDriveUrl(String(data.url || grant.accessUrl || ''));
   } catch (err: any) {
     clearTimeout(timeoutId);
     if (err?.name === 'AbortError') {
@@ -806,7 +1112,8 @@ async function postUploadFile(
   file: File | Blob,
   filename?: string,
   metadata?: any,
-  onProgress?: (pct: number) => void
+  onProgress?: (pct: number) => void,
+  options?: { suppressAuditError?: boolean }
 ): Promise<string> {
   const meta = normalizeUploadMeta(metadata);
   const rawFilename = filename || (file instanceof File ? file.name : '') || `upload_${Date.now()}.png`;
@@ -832,13 +1139,70 @@ async function postUploadFile(
 
   const finalStatus = Number(lastErr?.status || 500);
   const finalMessage = String(lastErr?.message || 'Lỗi tải ảnh lên Google Drive');
-  void fetch('/api/system/audit-errors', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
-    body: JSON.stringify({ method: 'PUT', path: '/api/storage/upload', statusCode: finalStatus, errorMessage: finalMessage }),
-  }).catch(() => {});
+  if (!options?.suppressAuditError) {
+    void fetch('/api/system/audit-errors', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+      body: JSON.stringify({
+        method: isSignatureUploadMeta(meta) ? 'POST' : 'PUT',
+        path: isSignatureUploadMeta(meta) ? '/api/storage/upload-direct' : '/api/storage/upload',
+        statusCode: finalStatus,
+        errorMessage: finalMessage,
+      }),
+    }).catch(() => {});
+  }
   throw lastErr || new Error(finalMessage);
 }
+
+async function uploadDataUriWithDedupe(
+  dataUri: string,
+  metadata?: any,
+  onProgress?: (pct: number) => void,
+  options?: { suppressAuditError?: boolean }
+): Promise<string> {
+  const meta = normalizeUploadMeta(metadata);
+  const cacheKey = buildDataUriUploadCacheKey(dataUri, meta);
+
+  const cachedUrl = completedDataUriUploadCache.get(cacheKey);
+  if (cachedUrl) {
+    onProgress?.(100);
+    return cachedUrl;
+  }
+
+  const existingInflight = inflightDataUriUploadMap.get(cacheKey);
+  if (existingInflight) {
+    const resolved = await existingInflight;
+    onProgress?.(100);
+    return resolved;
+  }
+
+  const uploadPromise = (async () => {
+    const blob = await dataUriToBlob(dataUri);
+    const rawExt = (blob.type.split('/')[1] || 'png').split(';')[0].split('+')[0];
+    const ext = rawExt === 'jpeg' ? 'jpg' : rawExt;
+    const url = await postUploadFile(blob, `upload_${Date.now()}.${ext}`, meta, onProgress, options);
+    setCompletedUploadCache(cacheKey, url);
+    return url;
+  })().finally(() => {
+    inflightDataUriUploadMap.delete(cacheKey);
+  });
+
+  inflightDataUriUploadMap.set(cacheKey, uploadPromise);
+  return uploadPromise;
+}
+
+export const prewarmSignatureUpload = async (
+  dataUri: string,
+  metadata?: any
+): Promise<string | null> => {
+  const trimmed = String(dataUri || '').trim();
+  if (!trimmed.startsWith('data:')) return trimmed || null;
+  try {
+    return await uploadDataUriWithDedupe(trimmed, metadata, undefined, { suppressAuditError: true });
+  } catch {
+    return null;
+  }
+};
 
 export interface BatchImageUploadResult {
   uploadedUrls: string[];
@@ -901,11 +1265,7 @@ export const uploadQMSImage = async (
       return trimmed;
     }
     if (trimmed.startsWith('data:')) {
-      const res = await fetch(trimmed);
-      const blob = await res.blob();
-      const rawExt = (blob.type.split('/')[1] || 'png').split(';')[0].split('+')[0];
-      const ext = rawExt === 'jpeg' ? 'jpg' : rawExt;
-      return postUploadFile(blob, `upload_${Date.now()}.${ext}`, metadata, onProgress);
+      return uploadDataUriWithDedupe(trimmed, metadata, onProgress);
     }
     return trimmed;
   }
@@ -916,9 +1276,7 @@ export const uploadQMSImage = async (
 export const uploadFileToStorage = async (file: File | Blob | string, customName?: string, metadata?: any): Promise<string> => {
   if (typeof file === 'string') {
     if (file.trim().startsWith('data:')) {
-      const res = await fetch(file);
-      const blob = await res.blob();
-      return postUploadFile(blob, customName || `upload_${Date.now()}.png`, metadata);
+      return uploadDataUriWithDedupe(file.trim(), metadata);
     }
     return uploadQMSImage(file, metadata);
   }

@@ -4,6 +4,7 @@ import { Eraser, FileSignature, Clock } from 'lucide-react';
 
 import { formatDateTime } from '../lib/utils';
 import { getProxyImageUrl } from '../src/utils';
+import { prewarmSignatureUpload } from '../services/apiService';
 
 interface SignaturePadProps {
     label: string;
@@ -14,8 +15,33 @@ interface SignaturePadProps {
         entityId: string;
         type: string;
         role: string;
+        ma_ct?: string;
     };
     isTemplateEditor?: boolean;
+}
+
+const COMPACT_SIG_WIDTH = 420;
+const COMPACT_SIG_HEIGHT = 140;
+const PREUPLOAD_DEBOUNCE_MS = 450;
+
+function exportCompactSignatureDataUrl(
+    sourceCanvas: HTMLCanvasElement,
+    scratchCanvas?: HTMLCanvasElement | null
+): string {
+    try {
+        const offscreen = scratchCanvas || document.createElement('canvas');
+        if (offscreen.width !== COMPACT_SIG_WIDTH) offscreen.width = COMPACT_SIG_WIDTH;
+        if (offscreen.height !== COMPACT_SIG_HEIGHT) offscreen.height = COMPACT_SIG_HEIGHT;
+        const ctx = offscreen.getContext('2d');
+        if (ctx) {
+            ctx.clearRect(0, 0, COMPACT_SIG_WIDTH, COMPACT_SIG_HEIGHT);
+            ctx.drawImage(sourceCanvas, 0, 0, COMPACT_SIG_WIDTH, COMPACT_SIG_HEIGHT);
+            return offscreen.toDataURL('image/png');
+        }
+    } catch {
+        // Fallback directly to source canvas
+    }
+    return sourceCanvas.toDataURL('image/png');
 }
 
 export const SignaturePad: React.FC<SignaturePadProps> = ({ 
@@ -27,6 +53,11 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
     isTemplateEditor = false
 }) => {
     const canvasRef = useRef<HTMLCanvasElement>(null);
+    const exportCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const lastEmittedValueRef = useRef<string>('');
+    const preuploadTimerRef = useRef<number | null>(null);
+    const strokeSeqRef = useRef<number>(0);
+    const isMountedRef = useRef<boolean>(true);
     const [isDrawing, setIsDrawing] = useState(false);
     const [isEmpty, setIsEmpty] = useState(!value);
     const [isChangeRequested, setIsChangeRequested] = useState(false);
@@ -45,8 +76,6 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
     };
     const user = getUser();
     
-    // Check if value is a data URL (manual signature) or a template URL
-    const isTemplate = value && !value.startsWith('data:');
     const savedSignature = user?.signature_template || user?.signatureTemplate;
     const isEditor = isTemplateEditor || 
         label.toLowerCase().includes('vẽ chữ ký mẫu') || 
@@ -59,10 +88,53 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
         isEditor
     );
 
+    const cancelPendingPreupload = () => {
+        if (preuploadTimerRef.current !== null) {
+            window.clearTimeout(preuploadTimerRef.current);
+            preuploadTimerRef.current = null;
+        }
+        strokeSeqRef.current += 1;
+    };
+
+    const schedulePreupload = (dataUri: string, delayMs: number = PREUPLOAD_DEBOUNCE_MS) => {
+        if (readOnly || !dataUri || !dataUri.startsWith('data:') || !uploadContext) return;
+        cancelPendingPreupload();
+        const seq = strokeSeqRef.current;
+        const snapshotCtx = {
+            entityId: uploadContext.entityId || 'new',
+            entityType: uploadContext.type || 'INSPECTION',
+            role: uploadContext.role || 'SIGNATURE',
+            ma_ct:
+                uploadContext.ma_ct ||
+                (uploadContext.type === 'INSPECTION' && typeof window !== 'undefined'
+                    ? String((window as any).current_ma_ct || '').trim() || undefined
+                    : undefined),
+        };
+        preuploadTimerRef.current = window.setTimeout(() => {
+            preuploadTimerRef.current = null;
+            if (!isMountedRef.current || strokeSeqRef.current !== seq) return;
+            void prewarmSignatureUpload(dataUri, snapshotCtx);
+        }, delayMs);
+    };
+
+    useEffect(() => {
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+            if (preuploadTimerRef.current !== null) {
+                window.clearTimeout(preuploadTimerRef.current);
+                preuploadTimerRef.current = null;
+            }
+        };
+    }, []);
+
     useEffect(() => {
         if (!readOnly && !value && savedSignature && !isEditor && !autoPopulatedRef.current) {
             autoPopulatedRef.current = true;
             onChange(savedSignature);
+            if (typeof savedSignature === 'string' && savedSignature.startsWith('data:')) {
+                schedulePreupload(savedSignature, 50);
+            }
         }
     }, [readOnly, value, savedSignature, isEditor, onChange]);
 
@@ -75,6 +147,13 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
     useEffect(() => {
         const canvas = canvasRef.current;
         if (canvas && value) {
+            setIsEmpty(false);
+            if (value === lastEmittedValueRef.current) {
+                return;
+            }
+            if (value.startsWith('data:')) {
+                schedulePreupload(value, 50);
+            }
             const ctx = canvas.getContext('2d');
             const img = new Image();
             img.crossOrigin = "anonymous"; 
@@ -83,8 +162,8 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
                 ctx?.drawImage(img, 0, 0, canvas.width, canvas.height);
             };
             img.src = getProxyImageUrl(value);
-            setIsEmpty(false);
         } else if (canvas && !value) {
+            lastEmittedValueRef.current = '';
             const ctx = canvas.getContext('2d');
             ctx?.clearRect(0, 0, canvas.width, canvas.height);
             setIsEmpty(true);
@@ -110,6 +189,7 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
 
+        cancelPendingPreupload();
         const { x, y } = getCanvasCoords(e, canvas);
 
         ctx.beginPath();
@@ -135,17 +215,24 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
     };
 
     const stopDrawing = async () => {
-        if (readOnly || isLocked) return;
+        if (readOnly || isLocked || !isDrawing) return;
         setIsDrawing(false);
         const canvas = canvasRef.current;
         if (canvas) {
-            const base64 = canvas.toDataURL('image/png');
-            onChange(base64); 
+            if (!exportCanvasRef.current) {
+                exportCanvasRef.current = document.createElement('canvas');
+            }
+            const compactDataUrl = exportCompactSignatureDataUrl(canvas, exportCanvasRef.current);
+            lastEmittedValueRef.current = compactDataUrl;
+            onChange(compactDataUrl);
+            schedulePreupload(compactDataUrl, PREUPLOAD_DEBOUNCE_MS);
         }
     };
 
     const clearSignature = () => {
         if (readOnly) return;
+        cancelPendingPreupload();
+        lastEmittedValueRef.current = '';
         const canvas = canvasRef.current;
         if (canvas) {
             const ctx = canvas.getContext('2d');
@@ -158,7 +245,11 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
 
     const handleUseTemplate = () => {
         if (savedSignature) {
+            lastEmittedValueRef.current = '';
             onChange(savedSignature);
+            if (typeof savedSignature === 'string' && savedSignature.startsWith('data:')) {
+                schedulePreupload(savedSignature, 50);
+            }
         } else if (user?.name) {
             // Generate a digital signature stamp if no template is saved
             const canvas = canvasRef.current;
@@ -188,9 +279,14 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
                     ctx.fillText(`CHỮ KÝ ĐIỆN TỬ - ${timestamp}`, canvas.width / 2, canvas.height / 2 + 35);
                     ctx.fillText(`VERIFIED BY AATN QMS`, canvas.width / 2, canvas.height / 2 + 55);
 
-                    const base64 = canvas.toDataURL('image/png');
-                    onChange(base64);
+                    if (!exportCanvasRef.current) {
+                        exportCanvasRef.current = document.createElement('canvas');
+                    }
+                    const compactDataUrl = exportCompactSignatureDataUrl(canvas, exportCanvasRef.current);
+                    lastEmittedValueRef.current = compactDataUrl;
+                    onChange(compactDataUrl);
                     setIsEmpty(false);
+                    schedulePreupload(compactDataUrl, 50);
                 }
             }
         }

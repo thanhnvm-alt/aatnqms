@@ -1046,6 +1046,11 @@ export const UserManagement: React.FC<UserManagementProps> = ({ currentUser, use
                                             label="Vẽ mẫu chữ ký cho NV" 
                                             value={formData.signature_template} 
                                             onChange={(val) => setFormData(prev => ({...prev, signature_template: val, signatureTemplate: val}))} 
+                                            uploadContext={{
+                                              entityId: editingUser ? editingUser.id : 'new',
+                                              type: 'USER',
+                                              role: 'SIGNATURE_TEMPLATE',
+                                            }}
                                             isTemplateEditor={true}
                                           />
                                       </div>

@@ -478,6 +478,7 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
         resolvedSig = await uploadQMSImage(resolvedSig, {
           entityType: 'INSPECTION',
           entityId: inspection.id || 'new',
+          ma_ct: inspection.ma_ct || (inspection as any).projectCode || inspection.ma_nha_may || undefined,
           role: showModal === 'SIGN1' ? 'SIGNATURE_TEAMLEAD' : 'SIGNATURE_MANAGER',
         });
       }
@@ -945,7 +946,21 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
               )}
 
               <div className="border border-slate-200 dark:border-slate-700 rounded-2xl overflow-hidden bg-slate-50 dark:bg-slate-950 p-2 shadow-inner">
-                <SignaturePad label="Chữ ký xác nhận" value={signature} onChange={setSignature} />
+                <SignaturePad
+                  label="Chữ ký xác nhận"
+                  value={signature}
+                  onChange={setSignature}
+                  uploadContext={{
+                    entityId: inspection.id || 'new',
+                    type: 'INSPECTION',
+                    role: showModal === 'SIGN1' ? 'SIGNATURE_TEAMLEAD' : 'SIGNATURE_MANAGER',
+                    ma_ct:
+                      inspection.ma_ct ||
+                      (inspection as any).projectCode ||
+                      inspection.ma_nha_may ||
+                      undefined,
+                  }}
+                />
               </div>
 
               {effectiveUser.signature_template && (

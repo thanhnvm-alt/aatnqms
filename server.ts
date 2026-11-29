@@ -1940,6 +1940,8 @@ app.get('/api/storage/status', (_req, res) => {
     configured: status.configured,
     missingEnvCount: status.missing.length,
     hasFolderId: status.hasFolderId,
+    hasFallbackFolderId: status.hasFallbackFolderId,
+    primaryDriveBypassed: status.primaryDriveBypassed,
   });
 });
 
@@ -2060,7 +2062,7 @@ const handleSignedStorageUpload = async (req: any, res: any) => {
             size: stored.size,
           });
         } catch (uploadErr: any) {
-          return sendErr(res, uploadErr, uploadErr?.statusCode || 502);
+          return sendErr(res, uploadErr, uploadErr?.statusCode || 424);
         }
       });
     }
@@ -2098,7 +2100,7 @@ const handleSignedStorageUpload = async (req: any, res: any) => {
           size: stored.size,
         });
       } catch (uploadErr: any) {
-        return sendErr(res, uploadErr, uploadErr?.statusCode || 502);
+        return sendErr(res, uploadErr, uploadErr?.statusCode || 424);
       }
     });
   } catch (err: any) {
@@ -2108,6 +2110,57 @@ const handleSignedStorageUpload = async (req: any, res: any) => {
 
 app.put('/api/storage/upload', handleSignedStorageUpload);
 app.post('/api/storage/upload', handleSignedStorageUpload);
+
+app.post('/api/storage/upload-direct', rawBinaryStorageMiddleware, async (req: any, res) => {
+  try {
+    googleDriveSystem.assertSystemDriveConfigured();
+
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      return res.status(400).json({ error: 'Nội dung tệp tải lên rỗng.' });
+    }
+    if (req.body.length > storageService.MAX_STORAGE_FILE_BYTES) {
+      return res.status(413).json({ error: 'Kích thước tệp vượt quá giới hạn 25MB.' });
+    }
+
+    const cleanMime = String(req.headers['content-type'] || 'application/octet-stream')
+      .split(';')[0]
+      .trim();
+    if (!storageService.isAllowedMimeType(cleanMime)) {
+      return res.status(400).json({ error: `Định dạng tệp không được hỗ trợ: ${cleanMime}` });
+    }
+
+    const entityType = String(req.query.entityType || req.query.type || 'GENERAL').trim() || 'GENERAL';
+    const maCt = String(req.query.ma_ct || req.query.projectCode || '').trim();
+    const role = String(req.query.role || '').trim();
+    const queryFilename = String(req.query.filename || `upload_${Date.now()}.png`).trim();
+
+    try {
+      const stored = await googleDriveSystem.uploadBufferToSystemDrive({
+        buffer: req.body,
+        filename: queryFilename,
+        mimeType: cleanMime,
+        entityType,
+        ma_ct: maCt,
+        role,
+      });
+      return res.json({
+        success: true,
+        fileId: stored.fileId,
+        storageKey: stored.storageKey,
+        url: stored.url,
+        accessUrl: stored.accessUrl,
+        signedDownloadUrl: stored.url,
+        filename: stored.name,
+        mimetype: stored.mimetype,
+        size: stored.size,
+      });
+    } catch (uploadErr: any) {
+      return sendErr(res, uploadErr, uploadErr?.statusCode || 424);
+    }
+  } catch (err: any) {
+    return sendErr(res, err, err?.statusCode || 424);
+  }
+});
 
 const inflightLegacyMigrations = new Map<string, Promise<{ ok: boolean; buf?: Buffer; contentType?: string; driveFileId?: string }>>();
 
@@ -2333,7 +2386,7 @@ app.post('/api/upload', (req: any, res) => {
         size: primary.size,
       });
     } catch (uploadErr: any) {
-      return sendErr(res, uploadErr, uploadErr?.statusCode || 502);
+      return sendErr(res, uploadErr, uploadErr?.statusCode || 424);
     }
   });
 });

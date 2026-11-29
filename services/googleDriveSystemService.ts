@@ -13,9 +13,11 @@ interface FolderCacheEntry {
   cachedAt: number;
 }
 
-const FOLDER_CACHE_TTL_MS = 30 * 60 * 1000;
+const FOLDER_CACHE_TTL_MS = 4 * 60 * 60 * 1000;
+const SHARED_DRIVE_FULL_TTL_MS = 5 * 60 * 1000;
 const folderCache = new Map<string, FolderCacheEntry>();
 const inflightFolderLookups = new Map<string, Promise<string>>();
+const sharedDriveFullUntil = new Map<string, number>();
 
 let cachedOAuthKey = '';
 let cachedOAuthClient: any = null;
@@ -27,22 +29,41 @@ function readDriveEnv() {
   ).trim();
   const refreshToken = String(process.env.GOOGLE_DRIVE_REFRESH_TOKEN || '').trim();
   const folderId = String(process.env.GOOGLE_DRIVE_FOLDER_ID || '').trim();
+  const fallbackFolderId = String(process.env.GOOGLE_DRIVE_FALLBACK_FOLDER_ID || '').trim();
+  const disableMyDriveFallback =
+    String(process.env.GOOGLE_DRIVE_DISABLE_MYDRIVE_FALLBACK || '').trim().toLowerCase() === 'true';
   const redirectUri = String(
     process.env.GOOGLE_DRIVE_REDIRECT_URI || 'https://developers.google.com/oauthplayground'
   ).trim();
-  return { clientId, clientSecret, refreshToken, folderId, redirectUri };
+  return {
+    clientId,
+    clientSecret,
+    refreshToken,
+    folderId,
+    fallbackFolderId,
+    disableMyDriveFallback,
+    redirectUri,
+  };
 }
 
-export function getSystemDriveConfigStatus(): SystemDriveConfigStatus {
+export function getSystemDriveConfigStatus(): SystemDriveConfigStatus & {
+  hasFallbackFolderId: boolean;
+  primaryDriveBypassed: boolean;
+} {
   const env = readDriveEnv();
   const missing: string[] = [];
   if (!env.clientId) missing.push('GOOGLE_DRIVE_CLIENT_ID');
   if (!env.clientSecret) missing.push('GOOGLE_DRIVE_CLIENT_SECRET');
   if (!env.refreshToken) missing.push('GOOGLE_DRIVE_REFRESH_TOKEN');
+  const primaryDriveBypassed = Boolean(
+    env.folderId && (sharedDriveFullUntil.get(env.folderId) || 0) > Date.now()
+  );
   return {
     configured: missing.length === 0,
     missing,
     hasFolderId: Boolean(env.folderId),
+    hasFallbackFolderId: Boolean(env.fallbackFolderId),
+    primaryDriveBypassed,
   };
 }
 
@@ -104,6 +125,147 @@ function sanitizeFolderSegment(raw?: string, fallback: string = 'GENERAL'): stri
     .replace(/[\\/:*?"<>|']/g, '_')
     .slice(0, 64);
   return cleaned || fallback;
+}
+
+export function resolveDriveTargetSegments(params: {
+  entityType?: string;
+  ma_ct?: string;
+  role?: string;
+}): { primaryBucket: string; dateBucket: string } {
+  const maCtClean = String(params.ma_ct || '').trim();
+  const rawType = String(params.entityType || '').trim().toUpperCase();
+  const normalizedEntityType =
+    rawType === 'INSPECTION' || rawType === 'INSPECTION_IMAGE' || rawType === 'SIGNATURE'
+      ? 'INSPECTION'
+      : String(params.entityType || '').trim() || 'GENERAL';
+
+  const primaryBucket = sanitizeFolderSegment(maCtClean || normalizedEntityType, 'GENERAL');
+  const dateBucket = getGmt7DateString();
+  return { primaryBucket, dateBucket };
+}
+
+export interface ClassifiedDriveError {
+  statusCode: number;
+  code: string;
+  userMessage: string;
+  rawMessage: string;
+  isQuotaOrLimitError: boolean;
+  isSharedDriveLimit: boolean;
+}
+
+export function classifyDriveUploadError(err: any): ClassifiedDriveError {
+  const statusFromErr = Number(err?.statusCode || err?.code || err?.response?.status || 0);
+  const reason = String(
+    err?.response?.data?.error?.errors?.[0]?.reason || err?.errors?.[0]?.reason || ''
+  ).trim();
+  const rawMessage = String(
+    err?.response?.data?.error?.message ||
+      err?.errors?.[0]?.message ||
+      err?.message ||
+      'Lỗi kết nối Google Drive API'
+  ).trim();
+  const combined = `${reason} ${rawMessage}`.toLowerCase();
+
+  const isSharedDriveLimit =
+    combined.includes('file limit for this shared drive') ||
+    combined.includes('shareddrivefilelimitexceeded') ||
+    combined.includes('numchildreninnonrootlimitexceeded') ||
+    combined.includes('teamdrivefilelimitexceeded');
+
+  if (isSharedDriveLimit) {
+    return {
+      statusCode: 507,
+      code: 'SHARED_DRIVE_FILE_LIMIT_EXCEEDED',
+      userMessage:
+        'Thư mục Shared Drive Google đã đạt giới hạn tối đa số lượng tệp/thư mục. Quản trị viên cần cấu hình GOOGLE_DRIVE_FOLDER_ID sang Shared Drive mới.',
+      rawMessage,
+      isQuotaOrLimitError: true,
+      isSharedDriveLimit: true,
+    };
+  }
+
+  const isStorageQuotaExceeded =
+    combined.includes('storagequotaexceeded') ||
+    combined.includes('drive storage quota has been exceeded') ||
+    combined.includes('quota exceeded');
+
+  if (isStorageQuotaExceeded) {
+    return {
+      statusCode: 507,
+      code: 'DRIVE_QUOTA_EXCEEDED',
+      userMessage:
+        'Dung lượng lưu trữ Google Drive của hệ thống đã đầy. Vui lòng giải phóng dung lượng hoặc đổi thư mục lưu trữ.',
+      rawMessage,
+      isQuotaOrLimitError: true,
+      isSharedDriveLimit: false,
+    };
+  }
+
+  if (
+    statusFromErr === 429 ||
+    combined.includes('ratelimitexceeded') ||
+    combined.includes('userratelimitexceeded') ||
+    combined.includes('rate limit')
+  ) {
+    return {
+      statusCode: 429,
+      code: 'DRIVE_RATE_LIMITED',
+      userMessage: 'Google Drive đang giới hạn tần suất tải tệp. Vui lòng thử lại sau vài giây.',
+      rawMessage,
+      isQuotaOrLimitError: false,
+      isSharedDriveLimit: false,
+    };
+  }
+
+  if (
+    statusFromErr === 401 ||
+    combined.includes('invalid_grant') ||
+    combined.includes('unauthorized_client') ||
+    combined.includes('access_denied') ||
+    combined.includes('oauth')
+  ) {
+    return {
+      statusCode: 503,
+      code: 'DRIVE_OAUTH_ERROR',
+      userMessage:
+        'Phiên xác thực Google Drive OAuth hệ thống đã hết hạn hoặc bị thu hồi. Vui lòng kết nối lại Google Drive.',
+      rawMessage,
+      isQuotaOrLimitError: false,
+      isSharedDriveLimit: false,
+    };
+  }
+
+  if (
+    statusFromErr === 403 ||
+    statusFromErr === 404 ||
+    combined.includes('filenotfound') ||
+    combined.includes('not found') ||
+    combined.includes('insufficient')
+  ) {
+    return {
+      statusCode: 424,
+      code: 'DRIVE_ACCESS_ERROR',
+      userMessage: `Không thể truy cập thư mục Google Drive đích: ${rawMessage}`,
+      rawMessage,
+      isQuotaOrLimitError: false,
+      isSharedDriveLimit: false,
+    };
+  }
+
+  return {
+    statusCode: 424,
+    code: 'DRIVE_UPLOAD_FAILED',
+    userMessage: `Không thể tải tệp lên Google Drive OAuth hệ thống: ${rawMessage}`,
+    rawMessage,
+    isQuotaOrLimitError: false,
+    isSharedDriveLimit: false,
+  };
+}
+
+export function resetDriveCacheForTesting(): void {
+  folderCache.clear();
+  inflightFolderLookups.clear();
+  sharedDriveFullUntil.clear();
 }
 
 async function findOrCreateDriveFolder(
@@ -172,6 +334,167 @@ export interface DriveUploadResult {
   folderId: string;
   size: number;
   mimetype: string;
+  usedFallback?: boolean;
+  storageTarget?: 'PRIMARY' | 'FALLBACK_FOLDER' | 'MY_DRIVE';
+}
+
+async function performUploadToRoot(
+  drive: any,
+  candidateRootId: string | undefined,
+  params: {
+    buffer: Buffer;
+    filename: string;
+    mimeType: string;
+    entityType?: string;
+    ma_ct?: string;
+    role?: string;
+  }
+): Promise<Omit<DriveUploadResult, 'usedFallback' | 'storageTarget'>> {
+  const rootFolderId = candidateRootId || (await findOrCreateDriveFolder(drive, 'AA_QMS_Uploads'));
+  const { primaryBucket, dateBucket } = resolveDriveTargetSegments(params);
+
+  const bucketFolderId = await findOrCreateDriveFolder(drive, primaryBucket, rootFolderId);
+  const targetFolderId = await findOrCreateDriveFolder(drive, dateBucket, bucketFolderId);
+
+  const ext = path.extname(params.filename || '') || '';
+  const base =
+    path
+      .basename(params.filename || 'file', ext)
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(0, 60) || 'asset';
+  const roleTag = params.role
+    ? `${String(params.role).toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 20)}_`
+    : '';
+  const driveFilename = `${Date.now()}_${roleTag}${base}${ext}`;
+  const resolvedMime = String(params.mimeType || 'application/octet-stream').split(';')[0].trim();
+
+  const uploadRes = await drive.files.create({
+    requestBody: {
+      name: driveFilename,
+      parents: [targetFolderId],
+      mimeType: resolvedMime,
+    },
+    media: {
+      mimeType: resolvedMime,
+      body: Readable.from(params.buffer),
+    },
+    fields: 'id, name, mimeType, size',
+    supportsAllDrives: true,
+  });
+
+  const fileId = uploadRes.data?.id;
+  if (!fileId) {
+    throw new Error('Google Drive API không trả về File ID sau khi tải lên.');
+  }
+
+  const mediaUrl = `/api/media/image/${fileId}`;
+  return {
+    fileId,
+    name: uploadRes.data?.name || driveFilename,
+    storageKey: `gdrive/${fileId}`,
+    url: mediaUrl,
+    accessUrl: mediaUrl,
+    folderId: targetFolderId,
+    size: params.buffer.length,
+    mimetype: resolvedMime,
+  };
+}
+
+export async function uploadBufferWithDriveClient(
+  drive: any,
+  params: {
+    buffer: Buffer;
+    filename: string;
+    mimeType: string;
+    entityType?: string;
+    ma_ct?: string;
+    role?: string;
+  },
+  envOverride?: Partial<ReturnType<typeof readDriveEnv>>
+): Promise<DriveUploadResult> {
+  const env = { ...readDriveEnv(), ...(envOverride || {}) };
+  const now = Date.now();
+  const candidates: Array<{ label: 'PRIMARY' | 'FALLBACK_FOLDER' | 'MY_DRIVE'; rootFolderId?: string }> = [];
+
+  if (env.folderId) {
+    const primaryBypassed = (sharedDriveFullUntil.get(env.folderId) || 0) > now;
+    if (!primaryBypassed) {
+      candidates.push({ label: 'PRIMARY', rootFolderId: env.folderId });
+    }
+  }
+
+  if (env.fallbackFolderId && env.fallbackFolderId !== env.folderId) {
+    const fallbackBypassed = (sharedDriveFullUntil.get(env.fallbackFolderId) || 0) > now;
+    if (!fallbackBypassed) {
+      candidates.push({ label: 'FALLBACK_FOLDER', rootFolderId: env.fallbackFolderId });
+    }
+  }
+
+  if (!env.disableMyDriveFallback) {
+    candidates.push({ label: 'MY_DRIVE', rootFolderId: undefined });
+  }
+
+  if (candidates.length === 0) {
+    const limitErr = classifyDriveUploadError(
+      new Error('The file limit for this shared drive has been exceeded.')
+    );
+    throw Object.assign(new Error(limitErr.userMessage), {
+      statusCode: limitErr.statusCode,
+      code: limitErr.code,
+      isQuotaOrLimitError: limitErr.isQuotaOrLimitError,
+      isSharedDriveLimit: limitErr.isSharedDriveLimit,
+    });
+  }
+
+  let lastClassified: ClassifiedDriveError | null = null;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    try {
+      const result = await performUploadToRoot(drive, candidate.rootFolderId, params);
+      const usedFallback = candidate.label !== 'PRIMARY' && Boolean(env.folderId);
+      if (usedFallback) {
+        console.warn(
+          `[SystemDriveOAuth] Primary Shared Drive unavailable/full; stored asset in ${candidate.label} folder ${result.folderId}`
+        );
+      }
+      return {
+        ...result,
+        usedFallback,
+        storageTarget: candidate.label,
+      };
+    } catch (err: any) {
+      const classified = classifyDriveUploadError(err);
+      lastClassified = classified;
+
+      const hasMoreCandidates = i < candidates.length - 1;
+      if (classified.isSharedDriveLimit && candidate.rootFolderId && hasMoreCandidates) {
+        sharedDriveFullUntil.set(candidate.rootFolderId, Date.now() + SHARED_DRIVE_FULL_TTL_MS);
+        console.warn(
+          `[SystemDriveOAuth] Folder ${candidate.rootFolderId} (${candidate.label}) reached Shared Drive file limit; switching to fallback destination.`
+        );
+        continue;
+      }
+
+      console.error('[SystemDriveOAuth] Upload failed:', classified.rawMessage);
+      throw Object.assign(new Error(classified.userMessage), {
+        statusCode: classified.statusCode,
+        code: classified.code,
+        isQuotaOrLimitError: classified.isQuotaOrLimitError,
+        isSharedDriveLimit: classified.isSharedDriveLimit,
+      });
+    }
+  }
+
+  const fallbackErr =
+    lastClassified ||
+    classifyDriveUploadError(new Error('Google Drive upload failed across all configured destinations.'));
+  throw Object.assign(new Error(fallbackErr.userMessage), {
+    statusCode: fallbackErr.statusCode,
+    code: fallbackErr.code,
+    isQuotaOrLimitError: fallbackErr.isQuotaOrLimitError,
+    isSharedDriveLimit: fallbackErr.isSharedDriveLimit,
+  });
 }
 
 export async function uploadBufferToSystemDrive(params: {
@@ -183,75 +506,9 @@ export async function uploadBufferToSystemDrive(params: {
   role?: string;
 }): Promise<DriveUploadResult> {
   assertSystemDriveConfigured();
-  const env = readDriveEnv();
   const authClient = getSystemOAuth2Client();
   const drive = google.drive({ version: 'v3', auth: authClient });
-
-  try {
-    const rootFolderId = env.folderId || (await findOrCreateDriveFolder(drive, 'AA_QMS_Uploads'));
-    const primaryBucket = sanitizeFolderSegment(
-      params.ma_ct || params.entityType || 'GENERAL',
-      'GENERAL'
-    );
-    const dateBucket = getGmt7DateString();
-
-    const bucketFolderId = await findOrCreateDriveFolder(drive, primaryBucket, rootFolderId);
-    const targetFolderId = await findOrCreateDriveFolder(drive, dateBucket, bucketFolderId);
-
-    const ext = path.extname(params.filename || '') || '';
-    const base = path
-      .basename(params.filename || 'file', ext)
-      .replace(/[^a-zA-Z0-9._-]/g, '_')
-      .slice(0, 60) || 'asset';
-    const roleTag = params.role
-      ? `${String(params.role).toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 20)}_`
-      : '';
-    const driveFilename = `${Date.now()}_${roleTag}${base}${ext}`;
-    const resolvedMime = String(params.mimeType || 'application/octet-stream').split(';')[0].trim();
-
-    const uploadRes = await drive.files.create({
-      requestBody: {
-        name: driveFilename,
-        parents: [targetFolderId],
-        mimeType: resolvedMime,
-      },
-      media: {
-        mimeType: resolvedMime,
-        body: Readable.from(params.buffer),
-      },
-      fields: 'id, name, mimeType, size',
-      supportsAllDrives: true,
-    });
-
-    const fileId = uploadRes.data?.id;
-    if (!fileId) {
-      throw new Error('Google Drive API không trả về File ID sau khi tải lên.');
-    }
-
-    const mediaUrl = `/api/media/image/${fileId}`;
-    return {
-      fileId,
-      name: uploadRes.data?.name || driveFilename,
-      storageKey: `gdrive/${fileId}`,
-      url: mediaUrl,
-      accessUrl: mediaUrl,
-      folderId: targetFolderId,
-      size: params.buffer.length,
-      mimetype: resolvedMime,
-    };
-  } catch (err: any) {
-    if (err?.statusCode === 503) throw err;
-    const apiMsg =
-      err?.response?.data?.error?.message ||
-      err?.errors?.[0]?.message ||
-      err?.message ||
-      'Lỗi kết nối Google Drive API';
-    console.error('[SystemDriveOAuth] Upload failed:', apiMsg);
-    throw Object.assign(
-      new Error(`Không thể tải tệp lên Google Drive OAuth hệ thống: ${apiMsg}`),
-      { statusCode: 502 }
-    );
-  }
+  return uploadBufferWithDriveClient(drive, params);
 }
 
 export async function downloadDriveFileWithSystemOAuth(

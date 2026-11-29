@@ -80,6 +80,15 @@ export function extractFormErrorMessage(err: any, fallback: string = 'Không th�
   if (!err) return fallback;
   const raw = typeof err === 'string' ? err : String(err?.message || err?.error || '');
   if (!raw.trim()) return fallback;
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes('<!doctype') ||
+    lower.includes('<html') ||
+    lower.includes('<!--[if') ||
+    lower.includes('<head>')
+  ) {
+    return 'Máy chủ hoặc cổng kết nối tạm thời gián đoạn khi xử lý yêu cầu. Vui lòng thử lại sau.';
+  }
   try {
     const parsed = JSON.parse(raw);
     if (parsed?.error) return String(parsed.error);

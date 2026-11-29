@@ -411,7 +411,12 @@ export const InspectionFormPQC: React.FC<InspectionFormProps> = ({ initialData, 
   }, []);
 
   useEffect(() => {
-    if (formData.ma_nha_may || formData.headcode || (formData.items && formData.items.length > 0)) {
+    if (
+      formData.ma_nha_may ||
+      formData.headcode ||
+      (formData.items && formData.items.length > 0) ||
+      (formData.images && formData.images.length > 0)
+    ) {
         PersistenceService.saveDraft('PQC', user.id, formData);
     }
   }, [formData]);
@@ -686,7 +691,7 @@ export const InspectionFormPQC: React.FC<InspectionFormProps> = ({ initialData, 
     try {
         const result = await uploadQMSImagesBatch(files, {
             entityId: formData.id || 'new',
-            ma_ct: formData.ma_ct,
+            ma_ct: formData.ma_ct || formData.ma_nha_may || formData.headcode || undefined,
             type: 'INSPECTION',
             role: activeUploadId === 'MAIN' ? 'MAIN' : 'ITEM'
         }, (percent) => {
@@ -739,7 +744,7 @@ export const InspectionFormPQC: React.FC<InspectionFormProps> = ({ initialData, 
 
           const uploadedUrl = await uploadQMSImage(file, {
               entityId: formData.id || 'new',
-              ma_ct: formData.ma_ct,
+              ma_ct: formData.ma_ct || formData.ma_nha_may || formData.headcode || undefined,
               type: 'INSPECTION',
               role: type === 'MAIN' ? 'MAIN' : 'ITEM'
           }, undefined, undefined, (percent) => {
