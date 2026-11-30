@@ -18,7 +18,6 @@ interface InspectionDetailProps {
   workshops?: Workshop[];
 }
 
-import { SignaturePad } from './SignaturePad';
 import { TwoTierApproval } from './TwoTierApproval';
 
 import QRCode from 'qrcode';
@@ -40,9 +39,6 @@ export const InspectionDetailFQC: React.FC<InspectionDetailProps> = ({ inspectio
 
   const canModify = !user.role?.includes('GUEST') && canUserModifyInspection(inspection, user);
   const isGuest = user.role === 'GUEST';
-  const [managerSig, setManagerSig] = useState('');
-  const [showModal, setShowModal] = useState(false);
-  const [isProcessing, setIsProcessing] = useState(false);
   const [lightboxState, setLightboxState] = useState<{ images: string[]; index: number; context?: string } | null>(null);
   const pdfContainerRef = useRef<HTMLDivElement>(null);
 
@@ -53,7 +49,6 @@ export const InspectionDetailFQC: React.FC<InspectionDetailProps> = ({ inspectio
   const commentCameraRef = useRef<HTMLInputElement>(null);
 
   const isApproved = ['APPROVED', 'LOCKED', 'COMPLETED'].includes(String(inspection.status || '').toUpperCase());
-  const isManager = user.role === 'ADMIN' || user.role === 'MANAGER';
 
   const handlePostComment = async () => {
     if (!newComment.trim() && commentAttachments.length === 0) return;
@@ -99,36 +94,6 @@ export const InspectionDetailFQC: React.FC<InspectionDetailProps> = ({ inspectio
 
   const handleEditCommentImage = (idx: number) => {
       setLightboxState({ images: commentAttachments, index: idx, context: 'PENDING_COMMENT' });
-  };
-
-  const handleApprove = async () => {
-      if (!managerSig) return alert("Vui lòng ký tên.");
-      setIsProcessing(true);
-      try { 
-          if (onApprove) await onApprove(inspection.id, managerSig, {
-              status: InspectionStatus.APPROVED,
-              managerName: user.name,
-              managerSignature: managerSig
-          }); 
-          setShowModal(false); 
-      } catch (e) { alert("Lỗi duyệt."); } finally { setIsProcessing(false); }
-  };
-
-  const handleReject = async () => {
-      const reason = window.prompt("Nhập lý do từ chối hồ sơ FQC này:");
-      if (reason === null) return;
-      if (!reason.trim()) return alert("Vui lòng nhập lý do từ chối.");
-
-      setIsProcessing(true);
-      try { 
-          if (onApprove) await onApprove(inspection.id, "", { 
-              status: InspectionStatus.REJECTED,
-              summary: (inspection.summary || "") + "\n\n[LÝ DO TỪ CHỐI]: " + reason 
-          }); 
-      } 
-      catch (e: any) { 
-          alert("Lỗi từ chối: " + (e.message || "Unknown Error")); 
-      } finally { setIsProcessing(false); }
   };
 
   const handleExportPDF = async () => {

@@ -1,7 +1,14 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
-import { Inspection, InspectionStatus, User, RoleObject, hasInspectionApprovalPermission } from '../types';
-import { ShieldCheck, CheckSquare, X, RefreshCw, AlertCircle, Sparkles, Ban, FastForward, Lock, Clock, History, ChevronDown, ChevronUp, CheckCircle2 } from 'lucide-react';
+import {
+  Inspection,
+  InspectionStatus,
+  User,
+  RoleObject,
+  hasInspectionApprovalPermission,
+  isOneTierInspectionType,
+} from '../types';
+import { ShieldCheck, CheckSquare, X, RefreshCw, AlertCircle, AlertTriangle, Sparkles, Ban, FastForward, Lock, Clock, History, ChevronDown, ChevronUp, CheckCircle2 } from 'lucide-react';
 import { SignaturePad } from './SignaturePad';
 import { getProxyImageUrl } from '../src/utils';
 import { fetchRoles, fetchInspectionAuditLogs, fetchUsers, uploadQMSImage, fetchInspectionById, isOptimisticLockConflictError } from '../services/apiService';
@@ -28,13 +35,20 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
   const [showLockConfirm, setShowLockConfirm] = useState(false);
   const [showRejectModal, setShowRejectModal] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
+  const [bypassReason, setBypassReason] = useState('');
   const [actionError, setActionError] = useState('');
+  const [actionSuccess, setActionSuccess] = useState('');
   const [actionConflict, setActionConflict] = useState(false);
   const [modalError, setModalError] = useState('');
   const [modalConflict, setModalConflict] = useState(false);
   const [rejectError, setRejectError] = useState('');
   const [rejectConflict, setRejectConflict] = useState(false);
   const [syncNotice, setSyncNotice] = useState('');
+
+  useEffect(() => {
+    setActionSuccess('');
+    setActionError('');
+  }, [inspection.id]);
 
   useEffect(() => {
     if (!inspection.id || isGuest) return;
@@ -91,6 +105,7 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
           line: 'Chuyền',
           managerName: 'Trưởng phòng duyệt',
           teamLeadName: 'Tổ trưởng duyệt',
+          l2BypassReason: 'Lý do duyệt vượt cấp L2',
           summary: 'Kết luận/Ý kiến',
           ngay_kiem_tra: 'Ngày kiểm tra',
           po_number: 'Số PO',
@@ -451,7 +466,10 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
   };
 
   const currentStatusUpper = String(inspection.status || 'PENDING').trim().toUpperCase();
-  const is1Level = inspection.type === 'IQC' || inspection.type === 'SITE';
+  const is1Level = isOneTierInspectionType(inspection.type);
+  const isDraftState = currentStatusUpper === 'DRAFT';
+  const isRejectedState = currentStatusUpper === 'REJECTED';
+  const isDraftOrRejected = isDraftState || isRejectedState;
   const isLockedFinal = currentStatusUpper === 'LOCKED';
   const isVerifiedState = currentStatusUpper === 'VERIFIED';
   const isApprovedState = currentStatusUpper === 'APPROVED' || currentStatusUpper === 'COMPLETED';
@@ -461,6 +479,36 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
   const canSignL1 = hasSignPermission('SIGN1');
   const canSignL2 = hasSignPermission('SIGN2');
   const isAdminUser = String(effectiveUser.role || '').toUpperCase() === 'ADMIN';
+
+  const openNcrInfo = useMemo(() => {
+    if (Array.isArray(inspection.openNcrs)) {
+      return {
+        count: typeof inspection.openNcrCount === 'number' ? inspection.openNcrCount : inspection.openNcrs.length,
+        list: inspection.openNcrs,
+      };
+    }
+    const list: Array<{ id: string; itemId?: string; defectCode?: string; status: string; description?: string }> = [];
+    const scan = (entries: any[], getId: (e: any) => string) => {
+      for (const entry of entries) {
+        const ncr = entry?.ncr;
+        if (!ncr || typeof ncr !== 'object') continue;
+        const hasBody = Boolean(ncr.description || ncr.issueDescription || ncr.defectCode || ncr.defect_code);
+        if (!hasBody) continue;
+        const st = String(ncr.status || 'OPEN').trim().toUpperCase();
+        if (st === 'CLOSED') continue;
+        list.push({
+          id: String(ncr.id || getId(entry) || `ncr_${list.length + 1}`),
+          itemId: getId(entry) || undefined,
+          defectCode: ncr.defectCode || ncr.defect_code || undefined,
+          status: st,
+          description: ncr.description || ncr.issueDescription || undefined,
+        });
+      }
+    };
+    if (Array.isArray(inspection.items)) scan(inspection.items, (it) => String(it?.id || ''));
+    if (Array.isArray(inspection.materials)) scan(inspection.materials, (m) => String(m?.id || m?.materialCode || ''));
+    return { count: list.length, list };
+  }, [inspection.openNcrs, inspection.openNcrCount, inspection.items, inspection.materials]);
 
   type SyncTargetMode = 'SIGN1' | 'SIGN2' | 'LOCK' | 'REJECT' | 'RELOAD';
 
@@ -476,6 +524,12 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
       return {
         ok: false,
         reason: 'Hồ sơ đã được khóa vĩnh viễn (LOCKED) bởi người dùng khác. Đã cập nhật trạng thái mới nhất.',
+      };
+    }
+    if (latestStatus === 'DRAFT' && mode !== 'RELOAD') {
+      return {
+        ok: false,
+        reason: 'Phiếu đang ở trạng thái Nháp (DRAFT) và chưa được gửi duyệt. Vui lòng gửi duyệt trước khi thao tác.',
       };
     }
     if (mode === 'SIGN1') {
@@ -505,6 +559,12 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
         };
       }
     } else if (mode === 'LOCK') {
+      if (latestStatus === 'REJECTED') {
+        return {
+          ok: false,
+          reason: 'Phiếu vừa bị trả lại (REJECTED), không thể khóa hồ sơ ISO.',
+        };
+      }
       if (!latestHasL2 && !['APPROVED', 'COMPLETED'].includes(latestStatus)) {
         return {
           ok: false,
@@ -557,8 +617,10 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
     setModalError('');
     setModalConflict(false);
     setActionError('');
+    setActionSuccess('');
     setActionConflict(false);
     setSyncNotice('');
+    setBypassReason('');
     setSignature(effectiveUser.signature_template || '');
     setShowModal(mode);
 
@@ -609,6 +671,7 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
     setModalError('');
     setModalConflict(false);
     setActionError('');
+    setActionSuccess('');
     setActionConflict(false);
     setSyncNotice('');
     if (!signature) {
@@ -634,6 +697,15 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
         return;
       }
       const baseRecord = syncRes.latest || inspection;
+      const baseIs1Tier = isOneTierInspectionType(baseRecord.type);
+      const baseHasL1 = Boolean(baseRecord.teamLeadSignature && String(baseRecord.teamLeadSignature).trim());
+      const baseIsVerified = String(baseRecord.status || '').trim().toUpperCase() === 'VERIFIED';
+      const needsBypass = mode === 'SIGN2' && !baseIs1Tier && !baseHasL1 && !baseIsVerified;
+
+      if (needsBypass && !bypassReason.trim()) {
+        setModalError('L1 Tổ trưởng chưa ký: Vui lòng nhập lý do duyệt vượt cấp L2 để ghi nhận Audit Trail.');
+        return;
+      }
 
       let resolvedSig = signature;
       if (resolvedSig.startsWith('data:')) {
@@ -656,19 +728,27 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
           version: baseRecord.version,
           __baseInspection: baseRecord,
         });
+        setActionSuccess('Đã ký xác nhận L1 (VERIFIED). Thông báo đã được gửi đến cấp phê duyệt L2.');
       } else {
         await onApprove(baseRecord.id, resolvedSig, {
           managerSignature: resolvedSig,
           managerName: effectiveUser.name,
           managerDate: nowISO,
           status: InspectionStatus.APPROVED,
+          ...(needsBypass ? { l2BypassReason: bypassReason.trim() } : {}),
           updatedAt: nowISO,
           version: baseRecord.version,
           __baseInspection: baseRecord,
         });
+        setActionSuccess(
+          needsBypass
+            ? 'Đã phê duyệt vượt cấp L2 (APPROVED). Bạn có thể kiểm tra và bấm Khóa hồ sơ ISO ngay bên dưới.'
+            : 'Đã ký phê duyệt L2 (APPROVED). Bạn có thể kiểm tra và bấm Khóa hồ sơ ISO ngay bên dưới.'
+        );
       }
       setShowModal(false);
       setSignature('');
+      setBypassReason('');
       setSyncNotice('');
     } catch (e) {
       const isConflict = isOptimisticLockConflictError(e);
@@ -681,6 +761,7 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
 
   const handleLockFinal = async () => {
     setActionError('');
+    setActionSuccess('');
     setActionConflict(false);
     setSyncNotice('');
     const syncRes = await syncLatestInspectionFromServer('LOCK');
@@ -700,6 +781,7 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
   const confirmLockFinal = async () => {
     setShowLockConfirm(false);
     setActionError('');
+    setActionSuccess('');
     setActionConflict(false);
     setSyncNotice('');
     setIsProcessing(true);
@@ -716,6 +798,7 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
         version: baseRecord.version,
         __baseInspection: baseRecord,
       });
+      setActionSuccess('Đã khóa hồ sơ ISO (LOCKED). Hồ sơ đã được đóng băng vĩnh viễn.');
     } catch (e) {
       const isConflict = isOptimisticLockConflictError(e);
       setActionConflict(isConflict);
@@ -727,10 +810,15 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
 
   const handleReject = async () => {
     setActionError('');
+    setActionSuccess('');
     setActionConflict(false);
     setRejectError('');
     setRejectConflict(false);
     setSyncNotice('');
+    if (isDraftOrRejected) {
+      setActionError('Không thể từ chối phiếu ở trạng thái Nháp hoặc đã Từ chối.');
+      return;
+    }
     if (!canSignL2 && !isAuthorizedTeam) {
       setActionError('Không thuộc thẩm quyền quản lý: Bạn không thuộc Tổ QC quản lý của người lập phiếu này.');
       return;
@@ -771,6 +859,7 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
       setShowRejectModal(false);
       setRejectReason('');
       setSyncNotice('');
+      setActionSuccess('Đã trả lại / từ chối hồ sơ (REJECTED). Người lập phiếu đã được thông báo.');
     } catch (e) {
       const isConflict = isOptimisticLockConflictError(e);
       setRejectConflict(isConflict);
@@ -782,6 +871,7 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
 
   const showSign1Button =
     !is1Level &&
+    !isDraftOrRejected &&
     canSignL1 &&
     !hasTeamLeadSig &&
     !hasManagerSig &&
@@ -789,16 +879,18 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
     !isApprovedState &&
     !isLockedFinal;
   const showSign2Button =
+    !isDraftOrRejected &&
     canSignL2 &&
     !hasManagerSig &&
     !isLockedFinal;
   const showLockButton = isApprovedState && hasManagerSig && (canSignL2 || isAdminUser);
   const canRejectCurrent =
+    !isDraftOrRejected &&
     (canSignL1 || canSignL2) &&
     !isLockedFinal &&
-    currentStatusUpper !== 'REJECTED' &&
     (!isApprovedState || canSignL2 || isAdminUser);
   const canClickReject = isApprovedState ? (canSignL2 || isAdminUser) : (canSignL2 || isAuthorizedTeam);
+  const requiresBypassReason = showModal === 'SIGN2' && !is1Level && !hasTeamLeadSig && !isVerifiedState;
 
   // ISO Immutability Lock (Frozen only at final LOCKED state)
   if (isLockedFinal) {
@@ -826,6 +918,23 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
                 </div>
             </div>
 
+            {actionSuccess && (
+              <div className="p-3 bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/50 rounded-xl text-xs text-emerald-700 dark:text-emerald-300 font-semibold flex items-center justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{actionSuccess}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActionSuccess('')}
+                  aria-label="Đóng thông báo"
+                  className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg hover:bg-emerald-100 dark:hover:bg-emerald-900/40 shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
             <div className={`grid grid-cols-1 ${(inspection.type === 'IQC' || inspection.type === 'SITE') ? 'md:grid-cols-2' : 'md:grid-cols-3'} gap-6`}>
                 <div className="space-y-3 bg-white dark:bg-slate-900/50 p-4 rounded-2xl border border-slate-100 dark:border-slate-800 shadow-sm relative overflow-hidden">
                     <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest block">NGƯỜI LẬP PHIẾU (QC)</p>
@@ -848,7 +957,7 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
                 {!(inspection.type === 'IQC' || inspection.type === 'SITE') && (
                     <div className="space-y-3 bg-white dark:bg-slate-900/50 p-4 rounded-2xl border border-slate-100 dark:border-slate-800 shadow-sm relative overflow-hidden">
                         <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest block">XÁC NHẬN L1 (TỔ TRƯỞNG)</p>
-                        <div className="h-24 bg-slate-50 dark:bg-slate-800 rounded-xl relative overflow-hidden flex items-center justify-center border border-slate-100 dark:border-slate-800 border-dashed">
+                        <div className="h-24 bg-slate-50 dark:bg-slate-800 rounded-xl relative overflow-hidden flex items-center justify-center border border-slate-100 dark:border-slate-800 border-dashed px-2">
                             {inspection.teamLeadSignature ? (
                                 <>
                                 <img src={getProxyImageUrl(inspection.teamLeadSignature)} alt="TeamLead" className="h-full object-contain mix-blend-multiply dark:mix-blend-normal relative z-10" referrerPolicy="no-referrer" />
@@ -859,9 +968,22 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
                                 </div>
                             </div>
                             </>
+                        ) : inspection.managerSignature ? (
+                          <div className="text-center px-2.5 py-1.5 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-lg">
+                            <span className="text-[10px] text-amber-700 dark:text-amber-300 font-bold uppercase flex items-center justify-center gap-1">
+                              <FastForward className="w-3.5 h-3.5 shrink-0" /> L2 duyệt vượt cấp
+                            </span>
+                            {inspection.l2BypassReason && (
+                              <p className="text-[10px] text-amber-800 dark:text-amber-200 mt-0.5 line-clamp-2 font-medium">
+                                Lý do: {inspection.l2BypassReason}
+                              </p>
+                            )}
+                          </div>
                         ) : <span className="text-[10px] font-black text-slate-300">N/A</span>}
                     </div>
-                    <p className="text-center font-black uppercase text-xs text-slate-800 dark:text-slate-200 truncate mt-2">{inspection.teamLeadName || 'Hệ thống tự động'}</p>
+                    <p className="text-center font-black uppercase text-xs text-slate-800 dark:text-slate-200 truncate mt-2">
+                      {inspection.teamLeadName || (inspection.managerSignature ? 'L2 duyệt vượt cấp' : 'Chưa xác nhận')}
+                    </p>
                 </div>
             )}
 
@@ -935,6 +1057,31 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
         </div>
       </div>
 
+      {isDraftState && (
+        <div className="p-3 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-700 dark:text-slate-200 font-semibold flex items-start gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-slate-500" />
+          <span>Phiếu đang ở trạng thái Nháp (DRAFT) — cần Gửi duyệt trước khi ký xác nhận L1/L2.</span>
+        </div>
+      )}
+
+      {isRejectedState && (
+        <div className="p-3 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded-xl text-xs text-red-700 dark:text-red-300 font-semibold flex items-start gap-2">
+          <Ban className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+          <span>Phiếu đang bị Từ chối (REJECTED) — cần người lập chỉnh sửa và gửi duyệt lại trước khi ký L1/L2.</span>
+        </div>
+      )}
+
+      {openNcrInfo.count > 0 && (
+        <div className="p-3 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-xl text-xs text-amber-800 dark:text-amber-200 font-semibold flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+          <div>
+            <span>
+              Cảnh báo NCR mở: Phiếu hiện còn <span className="font-mono tabular-nums font-bold">{openNcrInfo.count}</span> NCR chưa đóng (status khác CLOSED). Vui lòng rà soát trước khi phê duyệt L2 hoặc Khóa hồ sơ ISO.
+            </span>
+          </div>
+        </div>
+      )}
+
       {actionError && (
         <div className="p-3 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded-xl text-xs text-red-600 dark:text-red-400 font-semibold space-y-2">
           <div className="flex items-start gap-2">
@@ -954,6 +1101,23 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
               </button>
             </div>
           )}
+        </div>
+      )}
+
+      {actionSuccess && (
+        <div className="p-3 bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/50 rounded-xl text-xs text-emerald-700 dark:text-emerald-300 font-semibold flex items-center justify-between gap-2">
+          <div className="flex items-start gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{actionSuccess}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionSuccess('')}
+            aria-label="Đóng thông báo"
+            className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg hover:bg-emerald-100 dark:hover:bg-emerald-900/40 shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
@@ -1037,10 +1201,15 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
               {inspection.teamLeadSignature ? (
                 <img src={getProxyImageUrl(inspection.teamLeadSignature)} className="h-full object-contain relative z-10 mix-blend-multiply" referrerPolicy="no-referrer" alt="Team Lead Sig" />
               ) : inspection.managerSignature ? (
-                <div className="text-center px-3 py-2 bg-slate-100 dark:bg-slate-800/50 rounded-xl">
-                  <span className="text-[9px] text-slate-500 font-black tracking-widest uppercase flex items-center justify-center gap-1.5 opacity-70">
-                    <FastForward className="w-4 h-4" /> Bỏ Qua (L2 Đã Ký)
+                <div className="text-center px-3 py-2 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-xl max-w-full">
+                  <span className="text-[10px] text-amber-700 dark:text-amber-300 font-bold tracking-wide uppercase flex items-center justify-center gap-1.5">
+                    <FastForward className="w-3.5 h-3.5 shrink-0" /> L2 duyệt vượt cấp
                   </span>
+                  {inspection.l2BypassReason && (
+                    <p className="text-[10px] text-amber-800 dark:text-amber-200 mt-1 line-clamp-2 font-medium leading-snug">
+                      Lý do: {inspection.l2BypassReason}
+                    </p>
+                  )}
                 </div>
               ) : (
                 <div className="text-center">
@@ -1049,7 +1218,7 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
                       <button 
                         type="button"
                         onClick={() => openSigningModal('SIGN1')}
-                        className="min-h-[44px] lg:min-h-[38px] px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-[10px] font-black uppercase tracking-wider shadow-md transition-all active:scale-95 flex items-center gap-1.5 focus:outline-none"
+                        className="min-h-[44px] lg:min-h-[38px] px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-[10px] font-black uppercase tracking-wider shadow-md transition-all active:scale-95 flex items-center gap-1.5 focus:outline-none whitespace-nowrap"
                       >
                         <CheckSquare className="w-3.5 h-3.5" /> Ký xác nhận L1
                       </button>
@@ -1061,8 +1230,12 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
                         <p className="text-[7.5px] text-slate-400 mt-0.5 uppercase tracking-normal leading-none font-bold">Yêu cầu Tổ QC của: {inspection.inspectorName}</p>
                       </div>
                     )
+                  ) : isDraftState ? (
+                    <span className="text-xs text-slate-500 dark:text-slate-400 font-semibold">Chưa gửi duyệt</span>
+                  ) : isRejectedState ? (
+                    <span className="text-xs text-red-500 dark:text-red-400 font-semibold">Đã trả lại chỉnh sửa</span>
                   ) : (
-                    <span className="text-[10px] text-orange-400 font-bold animate-pulse tracking-wider">CHỜ TỔ TRƯỞNG DUYỆT</span>
+                    <span className="text-[10px] text-orange-600 dark:text-orange-400 font-bold tracking-wider uppercase">CHỜ TỔ TRƯỞNG DUYỆT</span>
                   )}
                 </div>
               )}
@@ -1073,6 +1246,8 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
                 <>
                   <div className="text-center font-black uppercase text-xs text-slate-800 dark:text-slate-200 truncate">{inspection.teamLeadName}</div>
                 </>
+              ) : inspection.managerSignature ? (
+                <div className="text-center text-xs font-semibold text-amber-700 dark:text-amber-300">L2 duyệt vượt cấp</div>
               ) : (
                 <div className="text-center text-xs italic text-slate-400">Chưa xác nhận</div>
               )}
@@ -1119,10 +1294,14 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
                   <button 
                     type="button"
                     onClick={() => openSigningModal('SIGN2')}
-                    className="min-h-[44px] lg:min-h-[38px] px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-[10px] font-black uppercase tracking-wider shadow-md transition-all active:scale-95 flex items-center gap-1.5 focus:outline-none"
+                    className="min-h-[44px] lg:min-h-[38px] px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-[10px] font-black uppercase tracking-wider shadow-md transition-all active:scale-95 flex items-center gap-1.5 focus:outline-none whitespace-nowrap"
                   >
                     <ShieldCheck className="w-3.5 h-3.5" /> Ký phê duyệt L2
                   </button>
+                ) : isDraftState ? (
+                  <span className="text-xs text-slate-500 dark:text-slate-400 font-semibold">Chưa gửi duyệt</span>
+                ) : isRejectedState ? (
+                  <span className="text-xs text-red-500 dark:text-red-400 font-semibold">Đã trả lại chỉnh sửa</span>
                 ) : isVerifiedState && !hasManagerSig ? (
                   <span className="text-[10px] text-cyan-600 dark:text-cyan-400 font-bold tracking-wider uppercase block px-2">
                     ĐÃ DUYỆT L1 • CHỜ TRƯỞNG PHÒNG DUYỆT L2
@@ -1198,6 +1377,34 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
                 </div>
               )}
 
+              {showModal === 'SIGN2' && openNcrInfo.count > 0 && (
+                <div className="p-3 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-xl text-xs text-amber-800 dark:text-amber-200 font-semibold flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                  <span>
+                    Phiếu vẫn còn <span className="font-mono tabular-nums font-bold">{openNcrInfo.count}</span> NCR chưa đóng. Bạn vẫn có thể ký phê duyệt nếu đã kiểm tra điều kiện chấp nhận.
+                  </span>
+                </div>
+              )}
+
+              {requiresBypassReason && (
+                <div className="p-3 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-xl space-y-2">
+                  <div className="flex items-start gap-2 text-xs text-amber-800 dark:text-amber-200 font-semibold">
+                    <FastForward className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                    <span>Duyệt vượt cấp L2 (Tổ trưởng L1 chưa ký). Vui lòng nhập lý do bắt buộc để lưu vào Audit Trail.</span>
+                  </div>
+                  <label className="text-[10px] font-black text-amber-800 dark:text-amber-200 uppercase tracking-wider block">
+                    Lý do duyệt vượt cấp (L1 chưa ký) *
+                  </label>
+                  <textarea
+                    value={bypassReason}
+                    onChange={(e) => setBypassReason(e.target.value)}
+                    rows={2}
+                    placeholder="Ví dụ: Tổ trưởng L1 đi công tác hiện trường, Trưởng phòng kiểm tra trực tiếp và phê duyệt..."
+                    className="w-full p-2.5 bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 rounded-lg text-sm text-slate-900 dark:text-slate-100 outline-none focus:ring-2 focus:ring-amber-400"
+                  />
+                </div>
+              )}
+
               <div className="border border-slate-200 dark:border-slate-700 rounded-2xl overflow-hidden bg-slate-50 dark:bg-slate-950 p-2 shadow-inner">
                 <SignaturePad
                   label="Chữ ký xác nhận"
@@ -1241,7 +1448,7 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
               <button 
                 type="button"
                 onClick={handleSigningSubmit}
-                disabled={!signature || isProcessing}
+                disabled={!signature || isProcessing || (requiresBypassReason && !bypassReason.trim())}
                 className="min-h-[44px] sm:min-h-[36px] px-5 py-2 sm:py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-black uppercase tracking-widest disabled:opacity-50 transition-all flex items-center gap-2 whitespace-nowrap shrink-0"
               >
                 {isProcessing ? <RefreshCw className="w-4 h-4 animate-spin"/> : <ShieldCheck className="w-4 h-4"/>}
@@ -1332,7 +1539,11 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
         open={showLockConfirm}
         variant="warning"
         title="Khóa hồ sơ ISO (LOCKED)?"
-        message="Sau khi khóa, hồ sơ sẽ đóng băng vĩnh viễn và không thể chỉnh sửa. Bạn có chắc chắn muốn tiếp tục?"
+        message={
+          openNcrInfo.count > 0
+            ? `Lưu ý: Phiếu vẫn còn ${openNcrInfo.count} NCR chưa đóng. Sau khi khóa, hồ sơ sẽ đóng băng vĩnh viễn và không thể chỉnh sửa. Bạn có chắc chắn muốn tiếp tục?`
+            : 'Sau khi khóa, hồ sơ sẽ đóng băng vĩnh viễn và không thể chỉnh sửa. Bạn có chắc chắn muốn tiếp tục?'
+        }
         confirmLabel="Khóa hồ sơ"
         onConfirm={confirmLockFinal}
         onCancel={() => setShowLockConfirm(false)}

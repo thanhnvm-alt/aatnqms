@@ -23,7 +23,6 @@ interface InspectionDetailProps {
   onPostComment?: (id: string, comment: NCRComment) => Promise<void>;
 }
 
-import { SignaturePad } from './SignaturePad';
 import { getProxyImageUrl } from '../src/utils';
 import { TwoTierApproval } from './TwoTierApproval';
 import QRCode from 'qrcode';
@@ -34,9 +33,6 @@ export const InspectionDetailIQC: React.FC<InspectionDetailProps> = ({ inspectio
   const [newComment, setNewComment] = useState('');
   const [isSubmittingComment, setIsSubmittingComment] = useState(false);
   const [commentAttachments, setCommentAttachments] = useState<string[]>([]);
-  const [showManagerModal, setShowManagerModal] = useState(false);
-  const [isProcessing, setIsProcessing] = useState(false);
-  const [managerSig, setManagerSig] = useState('');
   const [qrCodeUrl, setQrCodeUrl] = useState<string>('');
   
   useEffect(() => {
@@ -57,42 +53,7 @@ export const InspectionDetailIQC: React.FC<InspectionDetailProps> = ({ inspectio
   const isApproved = ['APPROVED', 'LOCKED', 'COMPLETED'].includes(String(inspection.status || '').toUpperCase());
   const isVerifiedL1 = String(inspection.status || '').toUpperCase() === 'VERIFIED';
   const isGuest = user.role === 'GUEST';
-  const isManager = user.role === 'ADMIN' || user.role === 'MANAGER';
   const canModify = !isGuest && canUserModifyInspection(inspection, user);
-
-  const handleManagerApprove = async () => {
-    if (!managerSig) { alert("Vui lòng ký tên trước khi phê duyệt."); return; }
-    if (!onApprove) return;
-    setIsProcessing(true);
-    try { 
-        await onApprove(inspection.id, managerSig, { 
-            managerName: user.name,
-            managerSignature: managerSig,
-            status: InspectionStatus.APPROVED
-        }); 
-        setShowManagerModal(false); 
-        // Logic handled by App.tsx (setView(LIST))
-    } 
-    catch (e) { alert("Lỗi khi phê duyệt."); } finally { setIsProcessing(false); }
-  };
-
-  const handleManagerReject = async () => {
-      const reason = window.prompt("Nhập lý do từ chối hồ sơ IQC này:");
-      if (reason === null) return;
-      if (!reason.trim()) return alert("Vui lòng nhập lý do từ chối.");
-
-      if (!onApprove) return;
-      setIsProcessing(true);
-      try { 
-          await onApprove(inspection.id, "", { 
-              status: InspectionStatus.REJECTED,
-              summary: (inspection.summary || "") + "\n\n[LÝ DO TỪ CHỐI]: " + reason 
-          }); 
-      } 
-      catch (e: any) { 
-          alert("Lỗi từ chối: " + (e.message || "Unknown Error")); 
-      } finally { setIsProcessing(false); }
-  };
 
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
       const files = e.target.files;

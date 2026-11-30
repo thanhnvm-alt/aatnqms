@@ -578,7 +578,27 @@ export interface Inspection {
   created_by?: string;
   priority?: string;
   version?: number;
+  l2BypassReason?: string;
+  openNcrCount?: number;
+  openNcrs?: Array<{
+    id: string;
+    itemId?: string;
+    defectCode?: string;
+    severity?: string;
+    status: string;
+    description?: string;
+    source?: 'NCR_TABLE' | 'EMBEDDED';
+  }>;
 }
+
+export type ApprovalStageFilter = '' | 'WAIT_MINE' | 'WAIT_L1' | 'WAIT_L2';
+
+export const ONE_TIER_INSPECTION_TYPES = ['IQC', 'SITE'] as const;
+
+export const isOneTierInspectionType = (type?: string | null): boolean => {
+  const t = String(type || '').trim().toUpperCase();
+  return t === 'IQC' || t === 'SITE';
+};
 
 export type RelatedSqcMatchReason = 'PO' | 'PR' | 'BOOKING' | 'MATERIAL';
 

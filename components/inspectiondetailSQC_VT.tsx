@@ -45,14 +45,12 @@ export const InspectionDetailSQC_VT: React.FC<InspectionDetailProps> = ({
   const commentCameraRef = useRef<HTMLInputElement>(null);
   
   // Modals
-  const [showManagerModal, setShowManagerModal] = useState(false);
   const [showProductionModal, setShowProductionModal] = useState(false);
   const [viewingNcr, setViewingNcr] = useState<NCR | null>(null);
   const [expandedMaterial, setExpandedMaterial] = useState<string | null>(null);
   const [lightboxState, setLightboxState] = useState<{ images: string[]; index: number; context?: string } | null>(null);
 
   // Signatures
-  const [managerSig, setManagerSig] = useState('');
   const [prodSig, setProdSig] = useState(inspection.productionSignature || '');
 
   const [qrCodeUrl, setQrCodeUrl] = useState<string>('');
@@ -96,7 +94,6 @@ export const InspectionDetailSQC_VT: React.FC<InspectionDetailProps> = ({
   const [prodComment, setProdComment] = useState(inspection.productionComment || '');
 
   const isAdmin = user.role === 'ADMIN';
-  const isManager = user.role === 'ADMIN' || user.role === 'MANAGER';
   const isApproved = ['APPROVED', 'LOCKED', 'COMPLETED'].includes(String(inspection.status || '').toUpperCase());
   const isVerifiedL1 = String(inspection.status || '').toUpperCase() === 'VERIFIED';
   const isProdSigned = !!inspection.productionSignature;
@@ -144,18 +141,6 @@ export const InspectionDetailSQC_VT: React.FC<InspectionDetailProps> = ({
 
   // --- ISO PERMISSION LOGIC ---
   const isOwner = inspection.inspectorName === user.name;
-
-  const handleManagerApprove = async () => {
-      if (!managerSig) { alert("Vui lòng ký tên trước khi phê duyệt."); return; }
-      if (!onApprove) return;
-      setIsProcessing(true);
-      try {
-          await onApprove(inspection.id, managerSig, { managerName: user.name });
-          alert("Phê duyệt thành công!");
-          setShowManagerModal(false);
-          onBack();
-      } catch (e) { alert("Lỗi khi phê duyệt."); } finally { setIsProcessing(false); }
-  };
 
   const handleProductionConfirm = async () => {
       if (!prodSig || !prodName.trim()) { alert("Vui lòng nhập họ tên và ký xác nhận."); return; }

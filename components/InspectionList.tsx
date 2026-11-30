@@ -1,13 +1,14 @@
 
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { useInspectionContext } from '../src/context/InspectionContext';
-import { Inspection, InspectionStatus, CheckStatus, Workshop, ModuleId, User, hasPermission } from '../types';
+import { Inspection, InspectionStatus, CheckStatus, Workshop, ModuleId, User, hasPermission, ApprovalStageFilter } from '../types';
 import { exportInspections, deleteInspection, importInspectionsFile, fetchInspectionById } from '../services/apiService';
 import { ProxyImage } from '../src/components/ProxyImage';
 import { getProxyImageUrl } from '../src/utils';
 import { formatDisplayDate, getGmt7DayBounds, getGmt7MonthBounds, getImplementationDate } from '../lib/utils';
 import { DateRangePicker } from './DateRangePicker';
 import { SearchableSelect } from './SearchableSelect';
+import { Combobox } from '../src/components/qms';
 import { 
   Search, RefreshCw, FolderOpen, Clock, Upload,
   Loader2, X, ChevronDown, ChevronRight, ChevronLeft, Maximize2,
@@ -304,8 +305,21 @@ export const InspectionList: React.FC<InspectionListProps> = ({
   const [filterStage, setFilterStage] = useState<string[]>([]);
   const [filterStatus, setFilterStatus] = useState<string[]>([]);
   const [filterType, setFilterType] = useState<string[]>([]);
+  const [approvalStage, setApprovalStage] = useState<ApprovalStageFilter>('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
+
+  const handleSelectApprovalStage = (next: ApprovalStageFilter) => {
+    setApprovalStage(next);
+    if (next) {
+      if (!selectedDateDesktop && !selectedMonthDesktop) {
+        setSelectedDateDesktop('ALL');
+      }
+      if (selectedProjectDesktop === null) {
+        setSelectedProjectDesktop('ALL');
+      }
+    }
+  };
   
   useEffect(() => {
     if (onFilterChange) {
@@ -330,6 +344,7 @@ export const InspectionList: React.FC<InspectionListProps> = ({
 
       onFilterChange({
         status: filterStatus.join(','),
+        approvalStage,
         search: searchTerm,
         qc: filterQC.join(','),
         workshop: filterWorkshop.join(','),
@@ -340,7 +355,7 @@ export const InspectionList: React.FC<InspectionListProps> = ({
         endDate: finalEndDate
       });
     }
-  }, [filterStatus, searchTerm, filterQC, filterWorkshop, filterProject, filterType, filterStage, startDate, endDate, selectedMonthDesktop, selectedDateDesktop, selectedProjectDesktop]);
+  }, [filterStatus, approvalStage, searchTerm, filterQC, filterWorkshop, filterProject, filterType, filterStage, startDate, endDate, selectedMonthDesktop, selectedDateDesktop, selectedProjectDesktop]);
 
   const workshopLabels = useMemo(() => {
     const map: Record<string, string> = {};
@@ -407,7 +422,7 @@ export const InspectionList: React.FC<InspectionListProps> = ({
       };
   }, [user, users, workshops, projects, inspections]);
 
-  const isFilterActive = filterQC.length > 0 || filterWorkshop.length > 0 || filterProject.length > 0 || filterStage.length > 0 || filterStatus.length > 0 || filterType.length > 0 || startDate !== '' || endDate !== '';
+  const isFilterActive = filterQC.length > 0 || filterWorkshop.length > 0 || filterProject.length > 0 || filterStage.length > 0 || filterStatus.length > 0 || filterType.length > 0 || approvalStage !== '' || startDate !== '' || endDate !== '';
 
   const handleExport = async (format: 'csv' | 'xlsx' = 'csv') => {
     if (exportingFormat) return;
@@ -421,6 +436,7 @@ export const InspectionList: React.FC<InspectionListProps> = ({
         project: filterProject.join(','),
         stage: filterStage.join(','),
         status: filterStatus.join(','),
+        ...(approvalStage ? { approvalStage } : {}),
         type: filterType.join(','),
         search: searchTerm,
         startDate,
@@ -542,6 +558,7 @@ export const InspectionList: React.FC<InspectionListProps> = ({
      if (filterQC.length > 0) args.qc = filterQC.join(',');
      if (filterWorkshop.length > 0) args.workshop = filterWorkshop.join(',');
      if (filterStatus.length > 0) args.status = filterStatus.join(',');
+     if (approvalStage) args.approvalStage = approvalStage;
      if (filterType.length > 0) args.type = filterType.join(',');
      if (filterStage.length > 0) args.stage = filterStage.join(',');
      if (filterProject.length > 0) args.project = filterProject.join(',');
@@ -554,7 +571,7 @@ export const InspectionList: React.FC<InspectionListProps> = ({
   // 1. Fetch dates on load / filter change
   useEffect(() => {
      loadDates(getFilterArgs());
-  }, [filterQC, filterWorkshop, filterStatus, filterType, filterStage, filterProject, startDate, endDate, searchTerm]);
+  }, [filterQC, filterWorkshop, filterStatus, approvalStage, filterType, filterStage, filterProject, startDate, endDate, searchTerm]);
 
   const nestedDatesTree = useMemo(() => {
     // Process the API response (from context: dates)
@@ -604,15 +621,15 @@ export const InspectionList: React.FC<InspectionListProps> = ({
     return { tree, noDateDates };
   }, [dates]);
 
-  // 2. Fetch projects only when Col 1 time selection (ALL / Month / Date) or search/date-range filter is active
+  // 2. Fetch projects only when Col 1 time selection (ALL / Month / Date) or search/date-range/approval filter is active
   useEffect(() => {
-    if (!searchTerm && !selectedDateDesktop && !selectedMonthDesktop && !startDate && !endDate) {
+    if (!searchTerm && !selectedDateDesktop && !selectedMonthDesktop && !startDate && !endDate && !approvalStage) {
       setProjects([]);
       return;
     }
 
     loadProjects(getFilterArgs(), selectedDateDesktop, selectedMonthDesktop);
-  }, [selectedDateDesktop, selectedMonthDesktop, filterQC, filterWorkshop, filterStatus, filterType, filterStage, filterProject, startDate, endDate, searchTerm]);
+  }, [selectedDateDesktop, selectedMonthDesktop, filterQC, filterWorkshop, filterStatus, approvalStage, filterType, filterStage, filterProject, startDate, endDate, searchTerm]);
 
   // 3. Trigger Item load strictly when Project is selected in Col 2 OR when searching (Global Search Mode)
   useEffect(() => {
@@ -662,7 +679,7 @@ export const InspectionList: React.FC<InspectionListProps> = ({
       });
 
       return () => { isActive = false; };
-  }, [selectedProjectDesktop, selectedDateDesktop, selectedMonthDesktop, filterQC, filterWorkshop, filterStatus, filterType, filterStage, filterProject, startDate, endDate, searchTerm]);
+  }, [selectedProjectDesktop, selectedDateDesktop, selectedMonthDesktop, filterQC, filterWorkshop, filterStatus, approvalStage, filterType, filterStage, filterProject, startDate, endDate, searchTerm]);
 
   const { desktopProjectsList, desktopItems } = useMemo(() => {
       let itemsForProject = lazyLoadedItems;
@@ -743,7 +760,24 @@ export const InspectionList: React.FC<InspectionListProps> = ({
                         <span className="font-black text-black dark:text-white uppercase text-xs lg:text-[10px] tracking-wider">Bộ lọc tìm kiếm</span>
                         <button onClick={() => setIsFilterOpen(false)} className="min-w-[44px] min-h-[44px] lg:min-w-[32px] lg:min-h-[32px] p-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition-colors text-slate-400 dark:text-slate-500 flex items-center justify-center"><X className="w-4 h-4" /></button>
                       </div>
-                      <div className="space-y-1 pb-1">
+                      <div className="space-y-2 pb-1">
+                          <div>
+                            <label className="text-[10px] font-black text-slate-500 dark:text-slate-400 uppercase tracking-wider block mb-1 px-1">
+                              CHỜ PHÊ DUYỆT
+                            </label>
+                            <Combobox<Exclude<ApprovalStageFilter, ''>>
+                              value={approvalStage || null}
+                              onChange={(val) => handleSelectApprovalStage(val || '')}
+                              placeholder="Tất cả trạng thái duyệt"
+                              searchPlaceholder="Tìm bộ lọc duyệt..."
+                              allowClear={true}
+                              options={[
+                                { value: 'WAIT_MINE', label: 'Chờ tôi duyệt' },
+                                { value: 'WAIT_L1', label: 'Chờ duyệt L1 (Tổ trưởng)' },
+                                { value: 'WAIT_L2', label: 'Chờ duyệt L2 (QA / Quản lý)' },
+                              ]}
+                            />
+                          </div>
                           <SearchableSelect 
                             label="LOẠI PHIẾU" 
                             values={filterType} 
@@ -780,7 +814,7 @@ export const InspectionList: React.FC<InspectionListProps> = ({
                             label="MÃ DỰ ÁN" 
                             values={filterProject} 
                             options={filterOptions.projects} 
-                            onChange={vals => setFilterProject(vals)}
+                            onChange={vals => setFilterProject(vals)} 
                           />
                           <DateRangePicker 
                             label="KHOẢNG NGÀY"
@@ -790,7 +824,7 @@ export const InspectionList: React.FC<InspectionListProps> = ({
                             onEndDateChange={setEndDate}
                           />
                           <div className="pt-1.5">
-                             <button onClick={() => { setFilterType([]); setFilterQC([]); setFilterWorkshop([]); setFilterProject([]); setFilterStage([]); setFilterStatus([]); setSearchTerm(''); setStartDate(''); setEndDate(''); setIsFilterOpen(false); }} className="w-full min-h-[44px] lg:min-h-[38px] py-2 bg-slate-100 dark:bg-slate-800 text-black dark:text-white rounded-xl text-xs lg:text-[10px] font-black uppercase hover:bg-slate-200 transition-all border border-slate-200 dark:border-slate-700 tracking-tighter">XÓA BỘ LỌC</button>
+                             <button onClick={() => { setFilterType([]); setFilterQC([]); setFilterWorkshop([]); setFilterProject([]); setFilterStage([]); setFilterStatus([]); setApprovalStage(''); setSearchTerm(''); setSearchInput(''); setStartDate(''); setEndDate(''); setIsFilterOpen(false); }} className="w-full min-h-[44px] lg:min-h-[38px] py-2 bg-slate-100 dark:bg-slate-800 text-black dark:text-white rounded-xl text-xs lg:text-[10px] font-black uppercase hover:bg-slate-200 transition-all border border-slate-200 dark:border-slate-700 tracking-tighter">XÓA BỘ LỌC</button>
                           </div>
                       </div>
                   </div>
@@ -849,6 +883,33 @@ export const InspectionList: React.FC<InspectionListProps> = ({
                   </div>
                 )}
               </div>
+          </div>
+
+          <div className="max-w-7xl mx-auto flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-2">
+            {(
+              [
+                { value: '' as ApprovalStageFilter, label: 'Tất cả' },
+                { value: 'WAIT_MINE' as ApprovalStageFilter, label: 'Chờ tôi duyệt' },
+                { value: 'WAIT_L1' as ApprovalStageFilter, label: 'Chờ duyệt L1' },
+                { value: 'WAIT_L2' as ApprovalStageFilter, label: 'Chờ duyệt L2' },
+              ]
+            ).map((tab) => {
+              const active = approvalStage === tab.value;
+              return (
+                <button
+                  key={tab.value || 'ALL'}
+                  type="button"
+                  onClick={() => handleSelectApprovalStage(tab.value)}
+                  className={`min-h-[44px] lg:min-h-[34px] px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 border ${
+                    active
+                      ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
+                      : 'bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
           </div>
 
           {(exportingFormat !== null || exportFeedback !== null) && (

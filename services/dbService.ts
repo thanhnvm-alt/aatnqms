@@ -1239,7 +1239,16 @@ function splitCsvParam(val: any): string[] {
     .filter((s) => s.length > 0 && s !== 'ALL');
 }
 
-function buildInspectionsWhereClause(
+export interface ApprovalMineScope {
+  sign1TwoTierTypes: string[];
+  sign2OneTierTypes: string[];
+  sign2TwoTierTypes: string[];
+}
+
+const ONE_TIER_SQL_TYPES = ['IQC', 'SITE'];
+const PENDING_LIKE_SQL_STATUSES = ['pending', 'submitted', 'flagged', 'in_progress'];
+
+export function buildInspectionsWhereClause(
   filters: any = {},
   options: { includeProject?: boolean; includeDateBounds?: boolean } = {}
 ): { whereSql: string; params: any[] } {
@@ -1279,6 +1288,45 @@ function buildInspectionsWhereClause(
     params.push(statuses.map((s) => s.toLowerCase()));
   } else {
     clauses.push(`COALESCE(UPPER(status), '') <> 'DELETED'`);
+  }
+
+  const approvalStage = String(filters.approvalStage || filters.approval_stage || '').trim().toUpperCase();
+  if (approvalStage === 'WAIT_L1') {
+    clauses.push(
+      `(UPPER(TRIM(COALESCE(type, ''))) <> ALL($${idx++}) AND LOWER(TRIM(COALESCE(status, ''))) = ANY($${idx++}))`
+    );
+    params.push(ONE_TIER_SQL_TYPES, PENDING_LIKE_SQL_STATUSES);
+  } else if (approvalStage === 'WAIT_L2') {
+    clauses.push(
+      `(LOWER(TRIM(COALESCE(status, ''))) = 'verified' OR (UPPER(TRIM(COALESCE(type, ''))) = ANY($${idx++}) AND LOWER(TRIM(COALESCE(status, ''))) = ANY($${idx++})))`
+    );
+    params.push(ONE_TIER_SQL_TYPES, PENDING_LIKE_SQL_STATUSES);
+  } else if (approvalStage === 'WAIT_MINE') {
+    const scope: ApprovalMineScope | undefined = filters.__approvalMineScope;
+    const orParts: string[] = [];
+    if (scope && Array.isArray(scope.sign1TwoTierTypes) && scope.sign1TwoTierTypes.length > 0) {
+      orParts.push(
+        `(LOWER(TRIM(COALESCE(status, ''))) = ANY($${idx++}) AND UPPER(TRIM(COALESCE(type, ''))) = ANY($${idx++}))`
+      );
+      params.push(PENDING_LIKE_SQL_STATUSES, scope.sign1TwoTierTypes);
+    }
+    if (scope && Array.isArray(scope.sign2OneTierTypes) && scope.sign2OneTierTypes.length > 0) {
+      orParts.push(
+        `(LOWER(TRIM(COALESCE(status, ''))) = ANY($${idx++}) AND UPPER(TRIM(COALESCE(type, ''))) = ANY($${idx++}))`
+      );
+      params.push(PENDING_LIKE_SQL_STATUSES, scope.sign2OneTierTypes);
+    }
+    if (scope && Array.isArray(scope.sign2TwoTierTypes) && scope.sign2TwoTierTypes.length > 0) {
+      orParts.push(
+        `(LOWER(TRIM(COALESCE(status, ''))) = 'verified' AND UPPER(TRIM(COALESCE(type, ''))) = ANY($${idx++}))`
+      );
+      params.push(scope.sign2TwoTierTypes);
+    }
+    if (orParts.length > 0) {
+      clauses.push(`(${orParts.join(' OR ')})`);
+    } else {
+      clauses.push('1 = 0');
+    }
   }
 
   const qcs = splitCsvParam(filters.qc).map((q) => q.toLowerCase());
@@ -2255,6 +2303,88 @@ function hydrateFormRowToInspection(row: any, defaultType: string = 'SQC_BTP'): 
     updatedAt: updatedTs,
     date_qc: parseUnixSeconds(row.date_qc),
     date_manager: parseUnixSeconds(row.date_manager),
+    l2BypassReason: row.l2_bypass_reason || extraData.l2BypassReason || undefined,
+  };
+}
+
+export async function attachOpenNcrsSummary(inspection: Inspection): Promise<Inspection> {
+  if (!inspection?.id) return inspection;
+  const openNcrs: NonNullable<Inspection['openNcrs']> = [];
+  const seenNcrIds = new Set<string>();
+  const seenItemIds = new Set<string>();
+  const closedIds = new Set<string>();
+  const closedItemIds = new Set<string>();
+
+  try {
+    const res = await query(
+      `SELECT id, item_id, defect_code, severity, status, description
+       FROM ${SCHEMA}.ncrs
+       WHERE inspection_id = $1 AND deleted_at IS NULL`,
+      [inspection.id]
+    );
+    for (const r of res.rows) {
+      const rId = String(r.id || '').trim();
+      const rItemId = String(r.item_id || '').trim();
+      const st = String(r.status || 'OPEN').trim().toUpperCase();
+      if (rId) seenNcrIds.add(rId);
+      if (rItemId) seenItemIds.add(rItemId);
+      if (st === 'CLOSED') {
+        if (rId) closedIds.add(rId);
+        if (rItemId) closedItemIds.add(rItemId);
+        continue;
+      }
+      openNcrs.push({
+        id: rId || rItemId,
+        itemId: rItemId || undefined,
+        defectCode: r.defect_code || undefined,
+        severity: r.severity || 'MINOR',
+        status: st,
+        description: r.description || undefined,
+        source: 'NCR_TABLE',
+      });
+    }
+  } catch (err: any) {
+    console.warn('attachOpenNcrsSummary warning:', err?.message);
+  }
+
+  const scanEmbedded = (entries: any[], idExtractor: (e: any) => string) => {
+    for (const entry of entries) {
+      const ncr = entry?.ncr;
+      if (!ncr || typeof ncr !== 'object') continue;
+      const hasBody = Boolean(ncr.description || ncr.issueDescription || ncr.defectCode || ncr.defect_code);
+      if (!hasBody) continue;
+      const st = String(ncr.status || 'OPEN').trim().toUpperCase();
+      if (st === 'CLOSED') continue;
+      const ncrId = String(ncr.id || '').trim();
+      const itemId = String(idExtractor(entry) || '').trim();
+      if ((ncrId && (seenNcrIds.has(ncrId) || closedIds.has(ncrId))) || (itemId && (seenItemIds.has(itemId) || closedItemIds.has(itemId)))) {
+        continue;
+      }
+      if (ncrId) seenNcrIds.add(ncrId);
+      if (itemId) seenItemIds.add(itemId);
+      openNcrs.push({
+        id: ncrId || itemId || `embedded_${openNcrs.length + 1}`,
+        itemId: itemId || undefined,
+        defectCode: ncr.defectCode || ncr.defect_code || undefined,
+        severity: ncr.severity || 'MINOR',
+        status: st,
+        description: ncr.description || ncr.issueDescription || undefined,
+        source: 'EMBEDDED',
+      });
+    }
+  };
+
+  if (Array.isArray(inspection.items)) {
+    scanEmbedded(inspection.items, (it) => String(it?.id || ''));
+  }
+  if (Array.isArray(inspection.materials)) {
+    scanEmbedded(inspection.materials, (mat) => String(mat?.id || mat?.materialCode || ''));
+  }
+
+  return {
+    ...inspection,
+    openNcrs,
+    openNcrCount: openNcrs.length,
   };
 }
 
@@ -2271,7 +2401,8 @@ export async function getInspectionById(id: string): Promise<Inspection | null> 
       );
       if (res.rows.length > 0) {
         const defaultType = table.replace('forms_', '').toUpperCase();
-        return hydrateFormRowToInspection(res.rows[0], defaultType);
+        const hydrated = hydrateFormRowToInspection(res.rows[0], defaultType);
+        return await attachOpenNcrsSummary(hydrated);
       }
     } catch (e) {
       // Table may not exist or differ; continue fallback search
@@ -2284,7 +2415,8 @@ export async function getInspectionById(id: string): Promise<Inspection | null> 
       [cleanId]
     );
     if (res.rows.length > 0) {
-      return hydrateFormRowToInspection(res.rows[0], res.rows[0].type || 'SQC_BTP');
+      const hydrated = hydrateFormRowToInspection(res.rows[0], res.rows[0].type || 'SQC_BTP');
+      return await attachOpenNcrsSummary(hydrated);
     }
   } catch (e) {
     console.warn('getInspectionById fallback error:', e);

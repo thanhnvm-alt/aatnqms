@@ -2045,11 +2045,26 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
     const resolvedManagerSig = String(
       payload.managerSignature || existingFormRow?.signature_manager || existingFormExtra?.managerSignature || ''
     ).trim();
-    if (isTwoTierForm && requestedStatus === 'APPROVED' && curCanonical !== 'APPROVED' && !resolvedManagerSig) {
-      throw Object.assign(
-        new Error('Không thể chuyển phiếu kiểm tra 2 cấp sang APPROVED khi chưa có chữ ký phê duyệt cấp L2.'),
-        { statusCode: 400 }
-      );
+    const resolvedTeamLeadSig = String(
+      payload.teamLeadSignature || existingFormRow?.signature_teamlead || existingFormExtra?.teamLeadSignature || ''
+    ).trim();
+    const resolvedBypassReason = String(
+      payload.l2BypassReason ?? payload.l2_bypass_reason ?? existingFormExtra?.l2BypassReason ?? ''
+    ).trim();
+
+    if (isTwoTierForm && requestedStatus === 'APPROVED' && curCanonical !== 'APPROVED') {
+      if (!resolvedManagerSig) {
+        throw Object.assign(
+          new Error('Không thể chuyển phiếu kiểm tra 2 cấp sang APPROVED khi chưa có chữ ký phê duyệt cấp L2.'),
+          { statusCode: 400 }
+        );
+      }
+      if (!resolvedTeamLeadSig && !resolvedBypassReason) {
+        throw Object.assign(
+          new Error('Duyệt vượt cấp L2 trên quy trình 2 cấp (khi Tổ trưởng L1 chưa ký) bắt buộc phải nhập lý do giải trình.'),
+          { statusCode: 400 }
+        );
+      }
     }
     if (requestedStatus === 'LOCKED') {
       if (!resolvedManagerSig) {
@@ -2131,6 +2146,11 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
   const cols = await getTableColumns(tableName);
   const resolvedStage = String(payload.stage || payload.inspectionStage || '').trim();
   const resolvedSubStage = String(payload.subStage || payload.sub_stage || '').trim();
+  const resolvedL2BypassReason = firstNonEmptyStr(
+    payload.l2BypassReason,
+    payload.l2_bypass_reason,
+    existingFormExtra?.l2BypassReason
+  );
   const fullData = {
     ...payload,
     id,
@@ -2138,6 +2158,7 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
     stage: resolvedStage,
     ...(payload.inspectionStage || resolvedStage ? { inspectionStage: payload.inspectionStage || resolvedStage } : {}),
     subStage: resolvedSubStage,
+    ...(resolvedL2BypassReason ? { l2BypassReason: resolvedL2BypassReason } : {}),
     status: statusVal,
     version: nextVersion,
     updated_at: nowTs,
@@ -2303,6 +2324,7 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
     managerSignature: src?.managerSignature ?? fallbackRow?.signature_manager ?? '',
     teamLeadSignature: src?.teamLeadSignature ?? fallbackRow?.signature_teamlead ?? '',
     productionSignature: src?.productionSignature ?? fallbackRow?.signature_production ?? '',
+    l2BypassReason: src?.l2BypassReason ?? src?.l2_bypass_reason ?? fallbackRow?.l2_bypass_reason ?? '',
   });
 
   await writeAuditLog({
@@ -2638,6 +2660,22 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
     }
   }
 
+  // 6. Server-authoritative inspection approval notifications (non-blocking, excludes actor)
+  await dispatchInspectionTransitionNotifications({
+    inspectionId: id,
+    typeUpper,
+    prevStatus: existingCanonical,
+    nextStatus: requestedStatus,
+    inspectorName,
+    createdBy: payload.created_by || existingRow?.created_by || inspectorName,
+    projectCode: payload.ma_ct || '',
+    projectName: payload.ten_ct || '',
+    l2BypassReason: resolvedL2BypassReason,
+    actorId: actorId || null,
+    actorUser: actorUser || null,
+    nowTs,
+  });
+
   return {
     success: true,
     inspection: {
@@ -2650,6 +2688,242 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
       updatedAt: nowTs,
     },
   };
+}
+
+function normalizeTeamStr(val?: string | null): string {
+  if (!val) return '';
+  return String(val)
+    .normalize('NFC')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]/g, '');
+}
+
+async function dispatchInspectionTransitionNotifications(params: {
+  inspectionId: string;
+  typeUpper: string;
+  prevStatus: CanonicalInspectionState | null;
+  nextStatus: CanonicalInspectionState;
+  inspectorName: string;
+  createdBy: string;
+  projectCode: string;
+  projectName: string;
+  l2BypassReason?: string;
+  actorId?: string | null;
+  actorUser?: any;
+  nowTs: number;
+}): Promise<void> {
+  const {
+    inspectionId,
+    typeUpper,
+    prevStatus,
+    nextStatus,
+    inspectorName,
+    createdBy,
+    projectCode,
+    projectName,
+    l2BypassReason,
+    actorId,
+    actorUser,
+    nowTs,
+  } = params;
+
+  try {
+    // Trigger only when status changes (or newly created as PENDING)
+    if (prevStatus === nextStatus) return;
+    if (nextStatus === 'DRAFT') return;
+
+    const usersRes = await query(
+      `SELECT id, name, username, msnv, role, position, to_qc, team_id, la_to_truong, allowed_modules, user_permissions, status, data
+       FROM ${SCHEMA}.users
+       WHERE deleted_at IS NULL`
+    );
+    const rolesRes = await query(
+      `SELECT id, name, permissions, data FROM ${SCHEMA}.qms_roles WHERE deleted_at IS NULL`
+    ).catch(() => ({ rows: [] as any[] }));
+
+    const activeUsers: any[] = [];
+    for (const r of usersRes.rows) {
+      if (isDisabledUserStatus(r.status)) continue;
+      const mapped = mapUserRow(r, { stripHeavyMedia: true });
+      const roleUpper = String(mapped.role || '').toUpperCase().trim();
+      const posUpper = String(mapped.position || '').toUpperCase().trim();
+      const userPerms: any[] = Array.isArray(mapped.userPermissions) ? mapped.userPermissions : [];
+      const rolePermissions: any[] = [];
+
+      for (const rRow of rolesRes.rows) {
+        const extra = safeJsonParse<Record<string, any>>(rRow.data, {});
+        const isPos = Boolean(extra.isPosition);
+        const rIdUpper = String(rRow.id || '').toUpperCase().trim();
+        const rNameUpper = String(rRow.name || '').toUpperCase().trim();
+        const matchesRole = !isPos && roleUpper && (rIdUpper === roleUpper || rNameUpper === roleUpper);
+        const matchesPos = isPos && posUpper && (rIdUpper === posUpper || rNameUpper === posUpper);
+        if (!matchesRole && !matchesPos) continue;
+        const rPerms = safeJsonParse<any[]>(rRow.permissions, Array.isArray(extra.permissions) ? extra.permissions : []);
+        for (const rp of rPerms) {
+          const rpMod = String(rp?.moduleId || '').toUpperCase().trim();
+          const hasExplicit = userPerms.some((up) => String(up?.moduleId || '').toUpperCase().trim() === rpMod);
+          if (!hasExplicit) rolePermissions.push(rp);
+        }
+      }
+      activeUsers.push({
+        ...mapped,
+        roleUpper,
+        rolePermissions,
+        msnv: r.msnv || mapped.msnv || '',
+      });
+    }
+
+    const excludedActorKeys = new Set<string>(
+      [actorId, actorUser?.id, actorUser?.username]
+        .filter(Boolean)
+        .map((s) => String(s).trim().toLowerCase())
+    );
+    const isActor = (u: any) => {
+      const uid = String(u?.id || '').trim().toLowerCase();
+      const uname = String(u?.username || '').trim().toLowerCase();
+      return (uid && excludedActorKeys.has(uid)) || (uname && excludedActorKeys.has(uname));
+    };
+
+    const matchTargets = [inspectorName, createdBy]
+      .map((s) => String(s || '').normalize('NFC').trim().toLowerCase())
+      .filter(Boolean);
+
+    const inspectorUser = activeUsers.find((u) => {
+      const candidates = [u.id, u.username, u.msnv, u.name]
+        .map((v) => String(v || '').normalize('NFC').trim().toLowerCase())
+        .filter(Boolean);
+      return matchTargets.some((t) => candidates.includes(t));
+    });
+
+    const is1Tier = typeUpper === 'IQC' || typeUpper === 'SITE';
+    const actorDisplayName = actorUser?.name || actorId || inspectorName || 'Hệ thống';
+    const projectLabel = [projectCode, projectName].filter(Boolean).join(' - ') || inspectionId;
+    const linkObj = { view: 'DETAIL', id: inspectionId };
+
+    const targets: Array<{ userId: string; type: string; title: string; message: string }> = [];
+    const seenUserIds = new Set<string>();
+    const addTarget = (u: any, notif: { type: string; title: string; message: string }) => {
+      const uid = String(u?.id || '').trim();
+      if (!uid || isActor(u) || seenUserIds.has(uid)) return;
+      seenUserIds.add(uid);
+      targets.push({ userId: uid, ...notif });
+    };
+
+    if (nextStatus === 'PENDING') {
+      if (is1Tier) {
+        // 1-tier (IQC / SITE) goes directly to L2 approvers
+        activeUsers
+          .filter((u) => hasServerInspectionApprovalPermission(u, typeUpper, 'SIGN2'))
+          .forEach((u) =>
+            addTarget(u, {
+              type: 'INFO',
+              title: `Phiếu ${typeUpper} mới chờ duyệt`,
+              message: `${inspectorName || actorDisplayName} vừa gửi phiếu ${typeUpper} (${projectLabel}) chờ phê duyệt.`,
+            })
+          );
+      } else {
+        // 2-tier goes to L1 team leads matching inspector's team first; fallback to all L1/QC_LEAD/QA/MANAGER
+        const inspTeamId = String(inspectorUser?.team_id || '').trim();
+        const inspTeamNorm = normalizeTeamStr(inspectorUser?.to_qc);
+
+        const allSign1Users = activeUsers.filter((u) =>
+          hasServerInspectionApprovalPermission(u, typeUpper, 'SIGN1')
+        );
+        const teamMatchedLeads = allSign1Users.filter((u) => {
+          const isLead = Boolean(u.la_to_truong) || u.roleUpper === 'QC_LEAD';
+          if (!isLead) return false;
+          if (inspTeamId && u.team_id && String(u.team_id).trim() === inspTeamId) return true;
+          const uTeamNorm = normalizeTeamStr(u.to_qc);
+          if (inspTeamNorm && uTeamNorm && (uTeamNorm === inspTeamNorm || uTeamNorm.includes(inspTeamNorm) || inspTeamNorm.includes(uTeamNorm))) {
+            return true;
+          }
+          return false;
+        });
+
+        const l1Recipients =
+          teamMatchedLeads.length > 0
+            ? teamMatchedLeads
+            : allSign1Users.filter(
+                (u) =>
+                  Boolean(u.la_to_truong) ||
+                  u.roleUpper === 'QC_LEAD' ||
+                  u.roleUpper === 'MANAGER' ||
+                  u.roleUpper === 'QA'
+              );
+
+        l1Recipients.forEach((u) =>
+          addTarget(u, {
+            type: 'INFO',
+            title: `Phiếu ${typeUpper} chờ xác nhận L1`,
+            message: `${inspectorName || actorDisplayName} vừa gửi phiếu ${typeUpper} (${projectLabel}) chờ Tổ trưởng L1 xác nhận.`,
+          })
+        );
+      }
+    } else if (nextStatus === 'VERIFIED') {
+      // L1 signed -> notify ALL L2 approvers + notify inspector
+      activeUsers
+        .filter((u) => hasServerInspectionApprovalPermission(u, typeUpper, 'SIGN2'))
+        .forEach((u) =>
+          addTarget(u, {
+            type: 'INFO',
+            title: `Phiếu ${typeUpper} chờ phê duyệt L2`,
+            message: `${actorDisplayName} đã xác nhận L1 cho phiếu ${typeUpper} (${projectLabel}). Vui lòng kiểm tra và ký duyệt L2.`,
+          })
+        );
+
+      if (inspectorUser) {
+        addTarget(inspectorUser, {
+          type: 'SUCCESS',
+          title: 'Phiếu đã được thẩm tra L1',
+          message: `${actorDisplayName} đã xác nhận L1 cho phiếu ${typeUpper} (${projectLabel}).`,
+        });
+      }
+    } else if (nextStatus === 'APPROVED') {
+      if (inspectorUser) {
+        addTarget(inspectorUser, {
+          type: 'SUCCESS',
+          title: 'Phiếu đã được phê duyệt L2',
+          message: l2BypassReason
+            ? `${actorDisplayName} đã phê duyệt vượt cấp L2 phiếu ${typeUpper} (${projectLabel}). Lý do: ${l2BypassReason}`
+            : `${actorDisplayName} đã phê duyệt phiếu ${typeUpper} (${projectLabel}).`,
+        });
+      }
+    } else if (nextStatus === 'LOCKED') {
+      if (inspectorUser) {
+        addTarget(inspectorUser, {
+          type: 'SUCCESS',
+          title: 'Phiếu đã khóa hồ sơ ISO',
+          message: `${actorDisplayName} đã khóa hồ sơ ISO (LOCKED) cho phiếu ${typeUpper} (${projectLabel}).`,
+        });
+      }
+    } else if (nextStatus === 'REJECTED') {
+      if (inspectorUser) {
+        addTarget(inspectorUser, {
+          type: 'NCR',
+          title: 'Phiếu bị từ chối / trả lại',
+          message: `${actorDisplayName} đã trả lại phiếu ${typeUpper} (${projectLabel}). Vui lòng chỉnh sửa và gửi duyệt lại.`,
+        });
+      }
+    }
+
+    if (targets.length === 0) return;
+
+    const notifLinkJson = JSON.stringify(linkObj);
+    const notifDataJson = JSON.stringify({ link: linkObj });
+    for (const t of targets) {
+      const notifId = `notif_${nowTs}_${crypto.randomUUID().slice(0, 8)}`;
+      await query(
+        `INSERT INTO ${SCHEMA}.notifications (id, user_id, type, title, message, data, link_json, is_read, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8)`,
+        [notifId, t.userId, t.type, t.title, t.message, notifDataJson, notifLinkJson, nowTs]
+      ).catch(() => {});
+    }
+  } catch (err: any) {
+    console.warn('[Inspection Transition Notification] Non-blocking warning:', err?.message);
+  }
 }
 
 export async function softDeleteInspectionRecord(id: string, actorId?: string | null) {

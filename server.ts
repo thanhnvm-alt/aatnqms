@@ -795,12 +795,35 @@ app.get('/api/suppliers/materials', async (req, res) => {
   }
 });
 
+const ONE_TIER_INSPECTION_TYPES = ['IQC', 'SITE'];
+const TWO_TIER_INSPECTION_TYPES = ['PQC', 'FQC', 'FSR', 'STEP', 'SPR', 'SQC_VT', 'SQC_BTP', 'SQC_TP', 'SQC_MAT'];
+
+function buildInspectionFilterWithApprovalScope(req: any): Record<string, any> {
+  const base = { ...(req.query || {}) } as Record<string, any>;
+  const stage = String(base.approvalStage || base.approval_stage || '').trim().toUpperCase();
+  if (stage === 'WAIT_MINE') {
+    const authUser = req.authUser;
+    base.__approvalMineScope = {
+      sign1TwoTierTypes: TWO_TIER_INSPECTION_TYPES.filter((t) =>
+        dbMod.hasServerInspectionApprovalPermission(authUser, t, 'SIGN1')
+      ),
+      sign2OneTierTypes: ONE_TIER_INSPECTION_TYPES.filter((t) =>
+        dbMod.hasServerInspectionApprovalPermission(authUser, t, 'SIGN2')
+      ),
+      sign2TwoTierTypes: TWO_TIER_INSPECTION_TYPES.filter((t) =>
+        dbMod.hasServerInspectionApprovalPermission(authUser, t, 'SIGN2')
+      ),
+    };
+  }
+  return base;
+}
+
 // --- M05 & M12: INSPECTIONS & TRASH ---
-app.get('/api/inspections', async (req, res) => {
+app.get('/api/inspections', async (req: any, res) => {
   try {
     const page = parseInt(req.query.page as string || '1', 10);
     const limit = parseInt(req.query.limit as string || '200', 10);
-    const result = await dbService.getInspectionsList(req.query, page, limit);
+    const result = await dbService.getInspectionsList(buildInspectionFilterWithApprovalScope(req), page, limit);
     res.json(result);
   } catch (err: any) {
     sendErr(res, err);
@@ -826,7 +849,7 @@ app.get('/api/export/inspections', async (req: any, res) => {
         ? Math.min(requestedLimit, format === 'csv' ? 100000 : 50000)
         : defaultLimit;
 
-    const items = await dbService.getInspectionsExportRows(req.query, exportLimit);
+    const items = await dbService.getInspectionsExportRows(buildInspectionFilterWithApprovalScope(req), exportLimit);
 
     const toExportNumeric = (val: any, zeroIfMissing: boolean): number | '' => {
       if (val !== undefined && val !== null && String(val).trim() !== '') {
@@ -1079,18 +1102,18 @@ app.get('/api/export/ipo', async (req, res) => {
   }
 });
 
-app.get('/api/inspections/dates', async (req, res) => {
+app.get('/api/inspections/dates', async (req: any, res) => {
   try {
-    const dates = await dbService.getInspectionsDates(req.query);
+    const dates = await dbService.getInspectionsDates(buildInspectionFilterWithApprovalScope(req));
     res.json(dates);
   } catch (err: any) {
     sendErr(res, err);
   }
 });
 
-app.get('/api/inspections/projects', async (req, res) => {
+app.get('/api/inspections/projects', async (req: any, res) => {
   try {
-    const projects = await dbService.getInspectionsProjects(req.query);
+    const projects = await dbService.getInspectionsProjects(buildInspectionFilterWithApprovalScope(req));
     res.json(projects);
   } catch (err: any) {
     sendErr(res, err);

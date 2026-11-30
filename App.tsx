@@ -420,57 +420,6 @@ const App = () => {
     safeStorageRemove('aatn_saved_username');
   };
 
-  const notifyUsers = async (targetRoles: string[], title: string, message: string, link?: { view: ViewState, id: string }, excludeUserId?: string, sender?: User) => {
-    const isStandardMatch = (u: User) => targetRoles.includes(u.role as string);
-
-    const qaQcKeywords = ['QA', 'QC', 'CHẤT LƯỢNG', 'CHAT LUONG', 'QUALITY'];
-    const highLevelPositions = [
-      'TRƯỞNG BỘ PHẬN', 'TRUONG BO PHAN', 
-      'TRƯỞNG PHÒNG', 'TRUONG PHONG', 
-      'GIÁM ĐỐC', 'GIAM DOC'
-    ];
-    const teamLeadPositions = ['TỔ TRƯỞNG', 'TO TRUONG'];
-
-    const targets = users.filter(u => {
-      if (u.id === excludeUserId) return false;
-      
-      const userPos = (u.position || '').trim().toUpperCase();
-      const userDept = (u.phong_ban || (u as any).phongBan || '').trim().toUpperCase();
-      const isQaqcDept = qaQcKeywords.some(keyword => userDept.includes(keyword));
-      
-      const isHighLevel = highLevelPositions.some(pos => userPos.includes(pos)) && isQaqcDept;
-      const isStandardRole = isStandardMatch(u);
-      
-      // Rule: Team Leads ONLY receive from their own team (Strict restriction override)
-      const isTeamLead = teamLeadPositions.some(pos => userPos.includes(pos));
-
-      if (isTeamLead) {
-        if (!sender) return false; // Don't notify if we don't know who sent it
-        const uTeam = (u.to_qc || u.team_id || (u as any).toQC || '').trim().toUpperCase();
-        const sTeam = (sender.to_qc || sender.team_id || (sender as any).toQC || '').trim().toUpperCase();
-        return uTeam === sTeam && uTeam !== '';
-      }
-
-      // Rule: High Level QAQC Management or Managers/Admins receive all
-      return isStandardRole || isHighLevel;
-    });
-
-    // Notify asynchronously in parallel using Promise.all
-    await Promise.all(targets.map(async (target) => {
-      try {
-        await createNotification({
-          userId: target.id,
-          type: 'INFO',
-          title,
-          message,
-          link
-        });
-      } catch (e) {
-        console.error(`Failed to notify user ${target.id}`, e);
-      }
-    }));
-  };
-
   const updateSingleInspection = async (id: string, notifySuccess: boolean = true) => {
     try {
       const updated = await fetchInspectionById(id, { noCache: true });
@@ -574,13 +523,7 @@ const App = () => {
         ...(!hasExplicitBookingId && fallbackBookingId ? { booking_id: fallbackBookingId } : {}),
         ...(!hasExplicitBookingCode && fallbackBookingCode ? { booking_code: fallbackBookingCode } : {}),
       };
-      const isNew = !inspectionToSave.id || !inspections.find(i => i.id === inspectionToSave.id);
-      await saveInspectionToSheet(inspectionToSave); 
-      
-      if (isNew && user) {
-        // Notify Managers and Admins about new report
-        notifyUsers(['MANAGER', 'ADMIN'], 'Phiếu báo cáo mới', `QC ${user.name} vừa gửi phiếu ${inspectionToSave.type} cho dự án ${inspectionToSave.ten_ct}`, { view: 'DETAIL', id: inspectionToSave.id }, user.id, user);
-      }
+      await saveInspectionToSheet(inspectionToSave);
 
       const hasLinkedBooking = Boolean(
         (inspectionToSave as any)?.booking_id ||
@@ -792,13 +735,12 @@ const App = () => {
                           setActiveInspection(latest);
                           setInspections(prev => prev.map(item => item.id === latest.id ? latest : item));
                         },
-                  onApprove: async (id: string, sig: string, extra: any = {}) => { 
+                  onApprove: async (id: string, sig: string, extra: any = {}) => {
                     try {
                       const { __baseInspection, ...cleanExtra } = extra || {};
                       const baseRecord = (__baseInspection && __baseInspection.id === id) ? __baseInspection : activeInspection;
                       const updated = { ...baseRecord, ...cleanExtra };
-                      const oldStatus = String(baseRecord.status || '').toUpperCase();
-                      
+
                       // Handle explicit status or default to APPROVED only if no explicit status provided
                       if (cleanExtra?.status) {
                         updated.status = String(cleanExtra.status).toUpperCase() as InspectionStatus;
@@ -810,45 +752,13 @@ const App = () => {
                         updated.managerSignature = sig || cleanExtra.managerSignature;
                         updated.managerName = cleanExtra.managerName || user.name;
                       }
-                      
-                      const saveRes = await saveInspectionToSheet(updated); 
+
+                      const saveRes = await saveInspectionToSheet(updated);
                       const savedRecord = saveRes?.inspection ? { ...updated, ...saveRes.inspection } : updated;
                       setActiveInspection(savedRecord);
                       setInspections(prev => prev.map(item => item.id === id ? savedRecord : item));
-                      
-                      const nextStatusUpper = String(savedRecord.status || '').toUpperCase();
-                      if ((nextStatusUpper === 'APPROVED' || nextStatusUpper === 'VERIFIED' || nextStatusUpper === 'LOCKED') && oldStatus !== nextStatusUpper) {
-                        const inspector = users.find(u => u.name === savedRecord.inspectorName);
-                        if (inspector) {
-                          const actionTitle =
-                            nextStatusUpper === 'LOCKED'
-                              ? 'Phiếu đã khóa hồ sơ ISO'
-                              : nextStatusUpper === 'VERIFIED'
-                                ? 'Phiếu đã được thẩm tra'
-                                : 'Phiếu đã được phê duyệt';
-                          createNotification({
-                            userId: inspector.id,
-                            type: 'SUCCESS',
-                            title: actionTitle,
-                            message: `${user.name} đã cập nhật phiếu ${savedRecord.type} sang trạng thái ${nextStatusUpper}`,
-                            link: { view: 'DETAIL', id: savedRecord.id }
-                          });
-                        }
-                      } else if (nextStatusUpper === 'REJECTED') {
-                        const inspector = users.find(u => u.name === savedRecord.inspectorName);
-                        if (inspector) {
-                          createNotification({
-                            userId: inspector.id,
-                            type: 'NCR',
-                            title: 'Phiếu bị từ chối',
-                            message: `Quản lý ${user.name} đã từ chối phiếu ${savedRecord.type} của bạn`,
-                            link: { view: 'DETAIL', id: savedRecord.id }
-                          });
-                        }
-                      }
-                      
-                      await updateSingleInspection(id, true);
-                      setView(returnView);
+
+                      await updateSingleInspection(id, false);
                     } catch (error) {
                       throw error;
                     }

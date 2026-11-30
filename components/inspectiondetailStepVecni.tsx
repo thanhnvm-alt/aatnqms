@@ -19,8 +19,6 @@ interface InspectionDetailProps {
   workshops?: Workshop[];
 }
 
-import { SignaturePad } from './SignaturePad';
-import { } from '../src/utils';
 import { Send, Camera, MessageSquare, Image as ImageIcon } from 'lucide-react';
 
 export const InspectionDetailStepVecni: React.FC<InspectionDetailProps> = ({ inspection, user, onBack, onEdit, onDelete, onApprove, onInspectionSync, onPostComment }) => {

@@ -11,7 +11,6 @@ import {
   UserPlus, AlertOctagon, ChevronRight, Camera, Image as ImageIcon, PenTool,
   ClipboardList, ChevronUp, ChevronDown, Factory, Activity, Save, Check, Download, Link2
 } from 'lucide-react';
-import { SignaturePad } from './SignaturePad';
 import { TwoTierApproval } from './TwoTierApproval';
 import QRCode from 'qrcode';
 import { uploadQMSImage } from '../services/apiService';
@@ -40,10 +39,6 @@ export const InspectionDetailSQC_TP: React.FC<InspectionDetailProps> = ({
 }) => {
   const [expandedMaterial, setExpandedMaterial] = useState<string | null>(null);
   const [lightboxState, setLightboxState] = useState<{ images: string[]; index: number; context?: string } | null>(null);
-  const [showManagerModal, setShowManagerModal] = useState(false);
-  const [showProductionModal, setShowProductionModal] = useState(false);
-  const [isProcessing, setIsProcessing] = useState(false);
-  const [managerSig, setManagerSig] = useState('');
   const [qrCodeUrl, setQrCodeUrl] = useState<string>('');
 
   useEffect(() => {
@@ -67,7 +62,6 @@ export const InspectionDetailSQC_TP: React.FC<InspectionDetailProps> = ({
   const isApproved = ['APPROVED', 'LOCKED', 'COMPLETED'].includes(String(inspection.status || '').toUpperCase());
   const isVerifiedL1 = String(inspection.status || '').toUpperCase() === 'VERIFIED';
   const isGuest = user.role === 'GUEST';
-  const isManager = user.role === 'ADMIN' || user.role === 'MANAGER';
   const canModify = !isGuest && canUserModifyInspection(inspection, user);
 
   const handleExportPDF = async () => {
@@ -132,17 +126,6 @@ export const InspectionDetailSQC_TP: React.FC<InspectionDetailProps> = ({
     if (isValid(d)) return formatDateFns(d, 'dd/MM/yyyy');
     return inspection.date;
   }, [inspection.date]);
-
-  const handleManagerApprove = async () => {
-      if (!managerSig) { alert("Vui lòng ký tên trước khi phê duyệt."); return; }
-      if (!onApprove) return;
-      setIsProcessing(true);
-      try {
-          await onApprove(inspection.id, managerSig, { managerName: user.name });
-          setShowManagerModal(false);
-          onBack();
-      } catch (e) { alert("Lỗi khi phê duyệt."); } finally { setIsProcessing(false); }
-  };
 
   const handlePostComment = async () => {
       if (!newComment.trim() && commentAttachments.length === 0) return;

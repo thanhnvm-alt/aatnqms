@@ -25,18 +25,14 @@ interface InspectionDetailProps {
   workshops?: Workshop[];
 }
 
-import { SignaturePad } from './SignaturePad';
 import { TwoTierApproval } from './TwoTierApproval';
 import { } from '../src/utils';
 
 export const InspectionDetailFRS: React.FC<InspectionDetailProps> = ({ inspection, user, onBack, onEdit, onDelete, onApprove, onInspectionSync, onPostComment, workshops = [] }) => {
   const [newComment, setNewComment] = useState('');
   const [isSubmittingComment, setIsSubmittingComment] = useState(false);
-  const [isProcessing, setIsProcessing] = useState(false);
-  const [showManagerModal, setShowManagerModal] = useState(false);
   const [viewingNcr, setViewingNcr] = useState<NCR | null>(null);
   const [lightboxState, setLightboxState] = useState<{ images: string[]; index: number; context?: string } | null>(null);
-  const [managerSig, setManagerSig] = useState('');
   const [commentAttachments, setCommentAttachments] = useState<string[]>([]);
   const commentFileRef = useRef<HTMLInputElement>(null);
   const commentCameraRef = useRef<HTMLInputElement>(null);
@@ -57,7 +53,6 @@ export const InspectionDetailFRS: React.FC<InspectionDetailProps> = ({ inspectio
   }, [inspection.id]);
 
   const isAdmin = user.role === 'ADMIN';
-  const isManager = user.role === 'ADMIN' || user.role === 'MANAGER';
   const isGuest = user.role === 'GUEST';
   const isApproved = ['APPROVED', 'LOCKED', 'COMPLETED'].includes(String(inspection.status || '').toUpperCase());
   const isOwner = inspection.inspectorName === user.name;
@@ -82,18 +77,6 @@ export const InspectionDetailFRS: React.FC<InspectionDetailProps> = ({ inspectio
       console.error(err);
       alert('Không thể xuất PDF: ' + err.message);
     }
-  };
-
-  const handleManagerApprove = async () => {
-      if (!managerSig) { alert("Vui lòng ký tên trước khi phê duyệt."); return; }
-      if (!onApprove) return;
-      setIsProcessing(true);
-      try {
-          await onApprove(inspection.id, managerSig, { managerName: user.name });
-          alert("FSR Approved!");
-          setShowManagerModal(false);
-          onBack();
-      } catch (e) { alert("Lỗi khi phê duyệt."); } finally { setIsProcessing(false); }
   };
 
   const handlePostComment = async () => {

@@ -57,12 +57,10 @@ export const InspectionDetailPQC: React.FC<InspectionDetailProps> = ({ inspectio
     generateQR();
   }, [inspection.id]);
 
-  const [showManagerModal, setShowManagerModal] = useState(false);
   const [showProductionModal, setShowProductionModal] = useState(false);
   const [viewingNcr, setViewingNcr] = useState<NCR | null>(null);
   const [lightboxState, setLightboxState] = useState<{ images: string[]; index: number; context?: string } | null>(null);
-  
-  const [managerSig, setManagerSig] = useState('');
+
   const [prodSig, setProdSig] = useState(inspection.productionSignature || '');
   const [prodName, setProdName] = useState(inspection.productionName || '');
   const [prodComment, setProdComment] = useState(inspection.productionComment || '');
@@ -120,50 +118,6 @@ export const InspectionDetailPQC: React.FC<InspectionDetailProps> = ({ inspectio
       failRate: ins > 0 ? ((fai / ins) * 100).toFixed(1) : "0.0"
     };
   }, [inspection]);
-
-  const handleManagerApprove = async () => {
-      // Logic 1: Kiểm tra trạng thái NCR liên quan
-      const pendingNcrs = inspection.items.filter(it => it.ncr && it.ncr.status !== 'CLOSED');
-      if (pendingNcrs.length > 0) {
-          alert(`CẢNH BÁO: Còn ${pendingNcrs.length} hồ sơ NCR chưa được phê duyệt đóng (CLOSED). Vui lòng xử lý và phê duyệt tất cả NCR trước khi duyệt phiếu PQC này.`);
-          return;
-      }
-
-      if (!managerSig) return alert("Vui lòng ký tên xác nhận phê duyệt.");
-      if (!onApprove) return;
-      setIsProcessing(true);
-      try { 
-          await onApprove(inspection.id, managerSig, { 
-              managerName: user.name,
-              managerSignature: managerSig,
-              status: InspectionStatus.APPROVED
-          }); 
-          setShowManagerModal(false); 
-          // onBack() is handled by App.tsx (setView(LIST))
-      } 
-      catch (e: any) { 
-          alert("Lỗi phê duyệt: " + (e.message || "Unknown Error")); 
-      } finally { setIsProcessing(false); }
-  };
-
-  const handleManagerReject = async () => {
-      const reason = window.prompt("Nhập lý do từ chối hồ sơ này:");
-      if (reason === null) return;
-      if (!reason.trim()) return alert("Vui lòng nhập lý do từ chối.");
-
-      if (!onApprove) return;
-      setIsProcessing(true);
-      try { 
-          await onApprove(inspection.id, "", { 
-              status: InspectionStatus.REJECTED,
-              summary: (inspection.summary || "") + "\n\n[LÝ DO TỪ CHỐI]: " + reason 
-          }); 
-          // onBack() is handled by App.tsx
-      } 
-      catch (e: any) { 
-          alert("Lỗi từ chối: " + (e.message || "Unknown Error")); 
-      } finally { setIsProcessing(false); }
-  };
 
   const handleProductionConfirm = async () => {
       if (!prodSig || !prodName.trim()) return alert("Vui lòng ký và nhập họ tên người xác nhận.");

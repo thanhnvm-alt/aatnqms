@@ -25,7 +25,6 @@ interface InspectionDetailProps {
   onViewOnPlan?: (inspection: Inspection) => void;
 }
 
-import { SignaturePad } from './SignaturePad';
 import { TwoTierApproval } from './TwoTierApproval';
 import QRCode from 'qrcode';
 import { Download } from 'lucide-react';
@@ -44,9 +43,6 @@ export const InspectionDetailSITE: React.FC<InspectionDetailProps> = ({ inspecti
     generateQR();
   }, [inspection.id]);
 
-  const [showManagerModal, setShowManagerModal] = useState(false);
-  const [managerSig, setManagerSig] = useState('');
-  const [isProcessing, setIsProcessing] = useState(false);
   const [viewingNcr, setViewingNcr] = useState<NCR | null>(null);
   const [lightboxState, setLightboxState] = useState<{ images: string[]; index: number } | null>(null);
   
@@ -75,7 +71,6 @@ export const InspectionDetailSITE: React.FC<InspectionDetailProps> = ({ inspecti
   const isApproved = ['APPROVED', 'LOCKED', 'COMPLETED'].includes(String(inspection.status || '').toUpperCase());
   const isVerifiedL1 = String(inspection.status || '').toUpperCase() === 'VERIFIED';
   const isGuest = user.role === 'GUEST';
-  const isManager = user.role === 'ADMIN' || user.role === 'MANAGER';
   const isOwner = inspection.inspectorName === user.name;
   const canModify = !isGuest && canUserModifyInspection(inspection, user);
 
@@ -98,36 +93,6 @@ export const InspectionDetailSITE: React.FC<InspectionDetailProps> = ({ inspecti
           console.error(err);
           alert('Không thể xuất PDF: ' + err.message);
       }
-  };
-
-  const handleManagerApprove = async () => {
-      if (!managerSig) return alert("Vui lòng ký tên xác nhận.");
-      setIsProcessing(true);
-      try {
-          if (onApprove) await onApprove(inspection.id, managerSig, { 
-              managerName: user.name,
-              managerSignature: managerSig,
-              status: InspectionStatus.APPROVED
-          });
-          setShowManagerModal(false);
-      } catch (e) { alert("Lỗi phê duyệt."); } finally { setIsProcessing(false); }
-  };
-
-  const handleManagerReject = async () => {
-      const reason = window.prompt("Nhập lý do từ chối hồ sơ SITE QC này:");
-      if (reason === null) return;
-      if (!reason.trim()) return alert("Vui lòng nhập lý do từ chối.");
-
-      setIsProcessing(true);
-      try { 
-          if (onApprove) await onApprove(inspection.id, "", { 
-              status: InspectionStatus.REJECTED,
-              summary: (inspection.summary || "") + "\n\n[LÝ DO TỪ CHỐI]: " + reason 
-          }); 
-      } 
-      catch (e: any) { 
-          alert("Lỗi từ chối: " + (e.message || "Unknown Error")); 
-      } finally { setIsProcessing(false); }
   };
 
   const handlePostComment = async () => {
