@@ -561,29 +561,50 @@ export async function getSubcontractorBookings(filters: any = {}) {
     sql += ` AND sb.status = $${idx++}`;
     params.push(filters.status);
   }
-  // [Update - Lịch Nghiệm Thu GCN] - [2026-11-14 / v3.1.0] - Lọc chính xác đơn phân công theo QC phụ trách
-  if (filters.assignedQcId || filters.assigned_qc_id) {
-    const qcId = String(filters.assignedQcId || filters.assigned_qc_id).trim();
-    if (qcId) {
-      if (filters.assignedQcName || filters.assigned_qc_name) {
-        const qcName = String(filters.assignedQcName || filters.assigned_qc_name).trim();
-        sql += ` AND (sb.assigned_qc_id = $${idx} OR sb.assigned_qc_name ILIKE $${idx + 1})`;
-        params.push(qcId, `%${qcName}%`);
-        idx += 2;
-      } else {
-        sql += ` AND sb.assigned_qc_id = $${idx++}`;
-        params.push(qcId);
-      }
+  const unassignedRaw = filters.assignedQcUnassigned ?? filters.assigned_qc_unassigned;
+  const rawQcId = String(filters.assignedQcId || filters.assigned_qc_id || '').trim();
+  const rawQcName = String(filters.assignedQcName || filters.assigned_qc_name || '').trim();
+  const isUnassignedFilter =
+    unassignedRaw === true ||
+    unassignedRaw === 'true' ||
+    unassignedRaw === '1' ||
+    rawQcId === '__UNASSIGNED__';
+
+  // [Update - Lịch Nghiệm Thu GCN] - [2026-11-30 / v3.1.0] - Hỗ trợ lọc QC phụ trách (bao gồm Chưa phân công) và Người book
+  if (isUnassignedFilter) {
+    sql += ` AND (sb.assigned_qc_id IS NULL OR TRIM(sb.assigned_qc_id) = '') AND TRIM(COALESCE(sb.assigned_qc_name, '')) = ''`;
+  } else if (rawQcId) {
+    if (rawQcName) {
+      sql += ` AND (sb.assigned_qc_id = $${idx} OR sb.assigned_qc_name ILIKE $${idx + 1})`;
+      params.push(rawQcId, `%${rawQcName}%`);
+      idx += 2;
+    } else {
+      sql += ` AND sb.assigned_qc_id = $${idx++}`;
+      params.push(rawQcId);
     }
-  } else if (filters.assignedQcName || filters.assigned_qc_name) {
-    const qcName = String(filters.assignedQcName || filters.assigned_qc_name).trim();
-    if (qcName) {
-      sql += ` AND sb.assigned_qc_name ILIKE $${idx++}`;
-      params.push(`%${qcName}%`);
-    }
+  } else if (rawQcName) {
+    sql += ` AND sb.assigned_qc_name ILIKE $${idx++}`;
+    params.push(`%${rawQcName}%`);
   }
+
+  const rawRequesterId = String(filters.requesterId || filters.requester_id || '').trim();
+  const rawRequesterName = String(filters.requesterName || filters.requester_name || '').trim();
+  if (rawRequesterId) {
+    if (rawRequesterName) {
+      sql += ` AND (sb.requester_id = $${idx} OR sb.requester_name ILIKE $${idx + 1})`;
+      params.push(rawRequesterId, `%${rawRequesterName}%`);
+      idx += 2;
+    } else {
+      sql += ` AND sb.requester_id = $${idx++}`;
+      params.push(rawRequesterId);
+    }
+  } else if (rawRequesterName) {
+    sql += ` AND sb.requester_name ILIKE $${idx++}`;
+    params.push(`%${rawRequesterName}%`);
+  }
+
   if (filters.search) {
-    sql += ` AND (sb.booking_code ILIKE $${idx} OR sb.po_number ILIKE $${idx} OR sb.supplier_name ILIKE $${idx} OR sb.contact_person ILIKE $${idx} OR sb.items_json::text ILIKE $${idx})`;
+    sql += ` AND (sb.booking_code ILIKE $${idx} OR sb.po_number ILIKE $${idx} OR sb.supplier_name ILIKE $${idx} OR sb.contact_person ILIKE $${idx} OR sb.assigned_qc_name ILIKE $${idx} OR sb.requester_name ILIKE $${idx} OR sb.items_json::text ILIKE $${idx})`;
     params.push(`%${filters.search}%`);
     idx++;
   }

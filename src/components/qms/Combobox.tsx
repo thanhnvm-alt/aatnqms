@@ -60,7 +60,8 @@ export function Combobox<T extends string = string>({
     return options.filter((opt) => {
       const normLabel = normalizeVietnamese(opt.label);
       const normVal = normalizeVietnamese(opt.value);
-      return normLabel.includes(normQuery) || normVal.includes(normQuery);
+      const normDesc = opt.description ? normalizeVietnamese(opt.description) : '';
+      return normLabel.includes(normQuery) || normVal.includes(normQuery) || normDesc.includes(normQuery);
     });
   }, [options, query]);
 

@@ -18,11 +18,13 @@ import {
   findSupplierByName,
   saveSupplier,
   lookupPoMaterials,
-  syncSuppliersFromBookingsApi
+  syncSuppliersFromBookingsApi,
+  fetchUsers
 } from '../services/apiService.js';
 import {
   SearchInput,
   Combobox,
+  ComboboxOption,
   ConfirmDialog,
   Pagination,
 } from '../src/components/qms';
@@ -138,6 +140,7 @@ export const SubcontractorBookingManagement: React.FC<Props> = ({ currentUser, r
 
   const [bookings, setBookings] = useState<SubcontractorBooking[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [usersDirectory, setUsersDirectory] = useState<User[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [isReconciling, setIsReconciling] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
@@ -151,6 +154,8 @@ export const SubcontractorBookingManagement: React.FC<Props> = ({ currentUser, r
   const [supplierFilter, setSupplierFilter] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<string | null>(null);
   const [dateFilter, setDateFilter] = useState<string>('');
+  const [qcFilter, setQcFilter] = useState<string | null>(null);
+  const [requesterFilter, setRequesterFilter] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'GROUPED_BY_DATE' | 'FLAT'>('GROUPED_BY_DATE');
 
   const [expandedRowIds, setExpandedRowIds] = useState<Set<string>>(() => new Set());
@@ -306,15 +311,17 @@ export const SubcontractorBookingManagement: React.FC<Props> = ({ currentUser, r
   useEffect(() => {
     if (!m03Caps.canView) {
       setBookings([]);
+      setUsersDirectory([]);
       return;
     }
     loadData();
     loadSuppliersList();
+    loadUsersDirectory();
   }, [m03Caps.canView]);
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [search, sqcTypeFilter, supplierFilter, statusFilter, dateFilter]);
+  }, [search, sqcTypeFilter, supplierFilter, statusFilter, dateFilter, qcFilter, requesterFilter]);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -361,6 +368,20 @@ export const SubcontractorBookingManagement: React.FC<Props> = ({ currentUser, r
       setSuppliers(list);
     } catch (e) {
       console.warn("Could not load suppliers list:", e);
+    }
+  };
+
+  const loadUsersDirectory = async () => {
+    if (!m03Caps.canView) return;
+    try {
+      const list = await fetchUsers();
+      const activeUsers = (Array.isArray(list) ? list : []).filter((u) => {
+        const st = String(u.status || 'ACTIVE').toUpperCase();
+        return st !== 'INACTIVE' && st !== 'LOCKED' && st !== 'DISABLED';
+      });
+      setUsersDirectory(activeUsers);
+    } catch (e) {
+      console.warn('Could not load users directory for M03 filters:', e);
     }
   };
 
@@ -1291,6 +1312,234 @@ export const SubcontractorBookingManagement: React.FC<Props> = ({ currentUser, r
     { value: 'RETURNED_FOR_SUPPLEMENT', label: 'Yêu cầu kiểm lại / bổ sung' },
   ], []);
 
+  const normalizePersonText = (raw?: string | null): string =>
+    String(raw || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/đ/g, 'd')
+      .replace(/Đ/g, 'D')
+      .replace(/\s+/g, ' ')
+      .toLowerCase()
+      .trim();
+
+  const isQcPriorityMember = (u: User): boolean => {
+    const roleUpper = String(u.role || '').toUpperCase().trim();
+    if (roleUpper === 'QC_INSPECTOR' || roleUpper === 'QC_LEAD' || roleUpper === 'QA' || roleUpper === 'MANAGER') {
+      return true;
+    }
+    if (String(u.to_qc || '').trim()) return true;
+    const metaText = `${u.position || ''} ${u.phong_ban || ''} ${u.bo_phan || ''}`.toLowerCase();
+    return metaText.includes('qc') || metaText.includes('qa') || metaText.includes('chất lượng');
+  };
+
+  const mergedUsersDirectory = useMemo(() => {
+    const byId = new Map<string, User>();
+    for (const u of usersDirectory) {
+      if (u?.id) byId.set(String(u.id).trim(), u);
+    }
+    if (currentUser?.id && !byId.has(String(currentUser.id).trim())) {
+      byId.set(String(currentUser.id).trim(), currentUser);
+    }
+    return byId;
+  }, [usersDirectory, currentUser]);
+
+  const qcFilterOptions = useMemo<ComboboxOption<string>[]>(() => {
+    const UNASSIGNED_VAL = '__UNASSIGNED__';
+    let unassignedCount = 0;
+    const countById = new Map<string, number>();
+    const countByNormName = new Map<string, number>();
+    const displayByNormName = new Map<string, string>();
+    const legacyIdEntries = new Map<string, { id: string; name: string; count: number }>();
+
+    for (const b of bookings) {
+      const qId = String(b.assignedQcId || '').trim();
+      const qName = String(b.assignedQcName || '').trim();
+      if (!qId && !qName) {
+        unassignedCount++;
+        continue;
+      }
+      if (qId) {
+        countById.set(qId, (countById.get(qId) || 0) + 1);
+        if (!mergedUsersDirectory.has(qId)) {
+          const prev = legacyIdEntries.get(qId);
+          legacyIdEntries.set(qId, {
+            id: qId,
+            name: qName || prev?.name || qId,
+            count: (prev?.count || 0) + 1,
+          });
+        }
+      } else if (qName) {
+        const norm = normalizePersonText(qName);
+        countByNormName.set(norm, (countByNormName.get(norm) || 0) + 1);
+        if (!displayByNormName.has(norm)) displayByNormName.set(norm, qName);
+      }
+    }
+
+    const userNormNames = new Set<string>();
+    const dirUsers = Array.from(mergedUsersDirectory.values());
+    for (const u of dirUsers) {
+      const n = normalizePersonText(u.name);
+      if (n) userNormNames.add(n);
+    }
+
+    const getUserMatchCount = (u: User) => {
+      const uid = String(u.id).trim();
+      const norm = normalizePersonText(u.name);
+      return (countById.get(uid) || 0) + (norm ? countByNormName.get(norm) || 0 : 0);
+    };
+
+    const sortedDir = [...dirUsers].sort((a, b) => {
+      const aMe = currentUser?.id && a.id === currentUser.id ? 0 : 1;
+      const bMe = currentUser?.id && b.id === currentUser.id ? 0 : 1;
+      if (aMe !== bMe) return aMe - bMe;
+      const aQc = isQcPriorityMember(a) ? 0 : 1;
+      const bQc = isQcPriorityMember(b) ? 0 : 1;
+      if (aQc !== bQc) return aQc - bQc;
+      const aHas = getUserMatchCount(a) > 0 ? 0 : 1;
+      const bHas = getUserMatchCount(b) > 0 ? 0 : 1;
+      if (aHas !== bHas) return aHas - bHas;
+      return String(a.name || '').localeCompare(String(b.name || ''), 'vi');
+    });
+
+    const opts: ComboboxOption<string>[] = [
+      {
+        value: UNASSIGNED_VAL,
+        label: 'Chưa phân công',
+        description: `${unassignedCount} phiếu chưa giao QC`,
+      },
+    ];
+
+    for (const u of sortedDir) {
+      const cnt = getUserMatchCount(u);
+      const isQc = isQcPriorityMember(u);
+      if (!isQc && cnt === 0 && u.id !== currentUser?.id) continue;
+      const labelBase = `${u.name || u.username || u.id}${u.msnv ? ` (${u.msnv})` : ''}`;
+      const label = currentUser?.id === u.id ? `${labelBase} · Tôi` : labelBase;
+      const descParts = [
+        isQc ? 'Nhóm QC/QA' : 'Nhân sự khác',
+        u.to_qc || u.phong_ban || u.position || u.role,
+        cnt > 0 ? `${cnt} phiếu` : null,
+      ].filter(Boolean);
+      opts.push({
+        value: String(u.id).trim(),
+        label,
+        description: descParts.join(' · '),
+      });
+    }
+
+    for (const leg of legacyIdEntries.values()) {
+      opts.push({
+        value: leg.id,
+        label: leg.name,
+        description: `Từ dữ liệu phiếu · ${leg.count} phiếu`,
+      });
+    }
+
+    const legacyNames = Array.from(countByNormName.entries())
+      .filter(([norm]) => !userNormNames.has(norm))
+      .sort((a, b) => (displayByNormName.get(a[0]) || '').localeCompare(displayByNormName.get(b[0]) || '', 'vi'));
+
+    for (const [norm, cnt] of legacyNames) {
+      opts.push({
+        value: `name::${norm}`,
+        label: displayByNormName.get(norm) || norm,
+        description: `Từ dữ liệu phiếu · ${cnt} phiếu`,
+      });
+    }
+
+    return opts;
+  }, [bookings, mergedUsersDirectory, currentUser]);
+
+  const requesterFilterOptions = useMemo<ComboboxOption<string>[]>(() => {
+    const countById = new Map<string, number>();
+    const countByNormName = new Map<string, number>();
+    const displayByNormName = new Map<string, string>();
+    const legacyIdEntries = new Map<string, { id: string; name: string; count: number }>();
+
+    for (const b of bookings) {
+      const rId = String(b.requesterId || '').trim();
+      const rName = String(b.requesterName || '').trim();
+      if (!rId && !rName) continue;
+      if (rId) {
+        countById.set(rId, (countById.get(rId) || 0) + 1);
+        if (!mergedUsersDirectory.has(rId)) {
+          const prev = legacyIdEntries.get(rId);
+          legacyIdEntries.set(rId, {
+            id: rId,
+            name: rName || prev?.name || rId,
+            count: (prev?.count || 0) + 1,
+          });
+        }
+      } else if (rName) {
+        const norm = normalizePersonText(rName);
+        countByNormName.set(norm, (countByNormName.get(norm) || 0) + 1);
+        if (!displayByNormName.has(norm)) displayByNormName.set(norm, rName);
+      }
+    }
+
+    const userNormNames = new Set<string>();
+    const dirUsers = Array.from(mergedUsersDirectory.values());
+    for (const u of dirUsers) {
+      const n = normalizePersonText(u.name);
+      if (n) userNormNames.add(n);
+    }
+
+    const getUserMatchCount = (u: User) => {
+      const uid = String(u.id).trim();
+      const norm = normalizePersonText(u.name);
+      return (countById.get(uid) || 0) + (norm ? countByNormName.get(norm) || 0 : 0);
+    };
+
+    const sortedDir = [...dirUsers].sort((a, b) => {
+      const aMe = currentUser?.id && a.id === currentUser.id ? 0 : 1;
+      const bMe = currentUser?.id && b.id === currentUser.id ? 0 : 1;
+      if (aMe !== bMe) return aMe - bMe;
+      const aHas = getUserMatchCount(a) > 0 ? 0 : 1;
+      const bHas = getUserMatchCount(b) > 0 ? 0 : 1;
+      if (aHas !== bHas) return aHas - bHas;
+      return String(a.name || '').localeCompare(String(b.name || ''), 'vi');
+    });
+
+    const opts: ComboboxOption<string>[] = [];
+
+    for (const u of sortedDir) {
+      const cnt = getUserMatchCount(u);
+      const labelBase = `${u.name || u.username || u.id}${u.msnv ? ` (${u.msnv})` : ''}`;
+      const label = currentUser?.id === u.id ? `${labelBase} · Tôi` : labelBase;
+      const descParts = [
+        u.phong_ban || u.bo_phan || u.position || u.role,
+        cnt > 0 ? `${cnt} phiếu` : null,
+      ].filter(Boolean);
+      opts.push({
+        value: String(u.id).trim(),
+        label,
+        description: descParts.join(' · '),
+      });
+    }
+
+    for (const leg of legacyIdEntries.values()) {
+      opts.push({
+        value: leg.id,
+        label: leg.name,
+        description: `Từ dữ liệu phiếu · ${leg.count} phiếu`,
+      });
+    }
+
+    const legacyNames = Array.from(countByNormName.entries())
+      .filter(([norm]) => !userNormNames.has(norm))
+      .sort((a, b) => (displayByNormName.get(a[0]) || '').localeCompare(displayByNormName.get(b[0]) || '', 'vi'));
+
+    for (const [norm, cnt] of legacyNames) {
+      opts.push({
+        value: `name::${norm}`,
+        label: displayByNormName.get(norm) || norm,
+        description: `Từ dữ liệu phiếu · ${cnt} phiếu`,
+      });
+    }
+
+    return opts;
+  }, [bookings, mergedUsersDirectory, currentUser]);
+
   const toGmt7Ymd = (unixSeconds?: number): string => {
     if (!unixSeconds || unixSeconds <= 0) return '';
     try {
@@ -1347,6 +1596,42 @@ export const SubcontractorBookingManagement: React.FC<Props> = ({ currentUser, r
       const bkYmd = toGmt7Ymd(b.requestedDate);
       if (bkYmd !== dateFilter) return false;
     }
+    if (qcFilter !== null) {
+      const bQcId = String(b.assignedQcId || '').trim();
+      const bQcName = String(b.assignedQcName || '').trim();
+      if (qcFilter === '__UNASSIGNED__') {
+        if (bQcId || bQcName) return false;
+      } else if (qcFilter.startsWith('name::')) {
+        const targetNorm = qcFilter.slice(6);
+        if (bQcId || normalizePersonText(bQcName) !== targetNorm) return false;
+      } else {
+        const targetUser = mergedUsersDirectory.get(qcFilter);
+        if (bQcId) {
+          if (bQcId !== qcFilter) return false;
+        } else if (targetUser && bQcName) {
+          if (normalizePersonText(bQcName) !== normalizePersonText(targetUser.name)) return false;
+        } else {
+          return false;
+        }
+      }
+    }
+    if (requesterFilter !== null) {
+      const bReqId = String(b.requesterId || '').trim();
+      const bReqName = String(b.requesterName || '').trim();
+      if (requesterFilter.startsWith('name::')) {
+        const targetNorm = requesterFilter.slice(6);
+        if (bReqId || normalizePersonText(bReqName) !== targetNorm) return false;
+      } else {
+        const targetUser = mergedUsersDirectory.get(requesterFilter);
+        if (bReqId) {
+          if (bReqId !== requesterFilter) return false;
+        } else if (targetUser && bReqName) {
+          if (normalizePersonText(bReqName) !== normalizePersonText(targetUser.name)) return false;
+        } else {
+          return false;
+        }
+      }
+    }
     if (search) {
       const q = search.toLowerCase();
       const matchCode = b.bookingCode?.toLowerCase().includes(q);
@@ -1361,7 +1646,7 @@ export const SubcontractorBookingManagement: React.FC<Props> = ({ currentUser, r
       if (!matchCode && !matchPo && !matchSupp && !matchQc && !matchReq && !matchSqcId) return false;
     }
     return true;
-  }), [bookings, statusFilter, sqcTypeFilter, supplierFilter, dateFilter, search]);
+  }), [bookings, statusFilter, sqcTypeFilter, supplierFilter, dateFilter, qcFilter, requesterFilter, search, mergedUsersDirectory]);
 
   const paginatedBookings = useMemo(() => {
     const start = (currentPage - 1) * PAGE_SIZE;
@@ -1483,7 +1768,8 @@ export const SubcontractorBookingManagement: React.FC<Props> = ({ currentUser, r
     }
   };
 
-  const hasActiveFilters = Boolean(search || sqcTypeFilter || supplierFilter || statusFilter || dateFilter);
+  const activeFilterCount = [search, sqcTypeFilter, supplierFilter, statusFilter, dateFilter, qcFilter, requesterFilter].filter(Boolean).length;
+  const hasActiveFilters = activeFilterCount > 0;
 
   const clearAllFilters = () => {
     setSearch('');
@@ -1491,6 +1777,8 @@ export const SubcontractorBookingManagement: React.FC<Props> = ({ currentUser, r
     setSupplierFilter(null);
     setStatusFilter(null);
     setDateFilter('');
+    setQcFilter(null);
+    setRequesterFilter(null);
   };
 
   const existingPoBatchesForCreate = useMemo(() => {
@@ -1647,8 +1935,8 @@ export const SubcontractorBookingManagement: React.FC<Props> = ({ currentUser, r
             {filteredBookings.length.toLocaleString('vi-VN')} phiếu nghiệm thu
           </span>
           {hasActiveFilters && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
-              Đang lọc ({[search, sqcTypeFilter, supplierFilter, statusFilter, dateFilter].filter(Boolean).length})
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300 border border-blue-200 dark:border-blue-800 tabular-nums">
+              Đang lọc ({activeFilterCount})
             </span>
           )}
         </div>
@@ -1664,39 +1952,39 @@ export const SubcontractorBookingManagement: React.FC<Props> = ({ currentUser, r
                   ? 'bg-blue-600 text-white hover:bg-blue-700'
                   : 'bg-slate-100 hover:bg-slate-200 text-slate-700 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700'
               }`}
-              title="Bộ lọc tìm kiếm (5 bộ lọc)"
+              title="Bộ lọc tìm kiếm (7 bộ lọc)"
             >
               <Filter className="w-3.5 h-3.5" />
               <span>Bộ lọc</span>
               {hasActiveFilters && (
-                <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-white text-blue-600 text-[10px] font-bold">
-                  {[search, sqcTypeFilter, supplierFilter, statusFilter, dateFilter].filter(Boolean).length}
+                <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-white text-blue-600 text-[10px] font-bold tabular-nums">
+                  {activeFilterCount}
                 </span>
               )}
             </button>
 
             {showFiltersPanel && (
-              <div className="absolute right-0 top-full mt-2 w-80 sm:w-96 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-2xl z-[160] p-4 space-y-3">
+              <div className="absolute left-0 sm:left-auto sm:right-0 top-full mt-2 w-[calc(100vw-1.5rem)] max-w-[540px] sm:w-[540px] max-h-[calc(100dvh-7.5rem)] overflow-y-auto sm:overflow-visible bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-2xl z-[160] p-4 space-y-3">
                 <div className="flex items-center justify-between pb-2 border-b border-slate-200 dark:border-slate-800">
-                  <span className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200">5 Bộ lọc tìm kiếm</span>
+                  <span className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200">7 Bộ lọc tìm kiếm</span>
                   {hasActiveFilters && (
                     <button
                       type="button"
                       onClick={clearAllFilters}
-                      className="text-xs text-blue-600 hover:text-blue-700 dark:text-blue-400 font-medium cursor-pointer"
+                      className="min-h-[32px] px-2 text-xs text-blue-600 hover:text-blue-700 dark:text-blue-400 font-medium cursor-pointer rounded-md hover:bg-blue-50 dark:hover:bg-blue-950/40"
                     >
                       Xóa tất cả
                     </button>
                   )}
                 </div>
 
-                <div className="space-y-2.5">
-                  <div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="sm:col-span-2">
                     <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">1. Tìm kiếm từ khóa</label>
                     <SearchInput
                       value={search}
                       onChange={setSearch}
-                      placeholder="Tìm số PO, mã BK, xưởng vệ tinh..."
+                      placeholder="Tìm số PO, mã BK, xưởng vệ tinh, QC, người book..."
                       className="w-full"
                     />
                   </div>
@@ -1744,18 +2032,79 @@ export const SubcontractorBookingManagement: React.FC<Props> = ({ currentUser, r
                         type="date"
                         value={dateFilter}
                         onChange={(e) => setDateFilter(e.target.value)}
-                        className="w-full min-h-[36px] px-2 py-1 text-xs font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                        className="w-full min-h-[44px] lg:min-h-[38px] px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                       />
                       {dateFilter && (
                         <button
                           type="button"
                           onClick={() => setDateFilter('')}
-                          className="min-w-[36px] min-h-[36px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                          aria-label="Xóa ngày nghiệm thu"
+                          className="min-w-[40px] min-h-[40px] lg:min-w-[36px] lg:min-h-[36px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
                         >
                           <X className="w-4 h-4" />
                         </button>
                       )}
                     </div>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">6. QC phụ trách</label>
+                      {currentUser?.id && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setQcFilter((prev) => (prev === currentUser.id ? null : currentUser.id))
+                          }
+                          aria-pressed={qcFilter === currentUser.id}
+                          className={`px-2 py-0.5 min-h-[28px] sm:min-h-[24px] rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
+                            qcFilter === currentUser.id
+                              ? 'bg-blue-600 text-white border-blue-600'
+                              : 'bg-slate-100 hover:bg-slate-200 text-slate-700 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          Của tôi
+                        </button>
+                      )}
+                    </div>
+                    <Combobox
+                      value={qcFilter}
+                      onChange={setQcFilter}
+                      options={qcFilterOptions}
+                      placeholder="Tất cả QC phụ trách..."
+                      searchPlaceholder="Tìm tên, mã NV, tổ QC..."
+                      className="w-full"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">7. Người book</label>
+                      {currentUser?.id && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRequesterFilter((prev) => (prev === currentUser.id ? null : currentUser.id))
+                          }
+                          aria-pressed={requesterFilter === currentUser.id}
+                          className={`px-2 py-0.5 min-h-[28px] sm:min-h-[24px] rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
+                            requesterFilter === currentUser.id
+                              ? 'bg-blue-600 text-white border-blue-600'
+                              : 'bg-slate-100 hover:bg-slate-200 text-slate-700 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          Của tôi
+                        </button>
+                      )}
+                    </div>
+                    <Combobox
+                      value={requesterFilter}
+                      onChange={setRequesterFilter}
+                      options={requesterFilterOptions}
+                      placeholder="Tất cả người book..."
+                      searchPlaceholder="Tìm tên, phòng ban..."
+                      className="w-full"
+                    />
                   </div>
                 </div>
               </div>
