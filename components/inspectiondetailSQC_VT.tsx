@@ -372,7 +372,12 @@ export const InspectionDetailSQC_VT: React.FC<InspectionDetailProps> = ({
                                     <div className={`w-9 h-9 rounded-xl flex items-center justify-center font-bold text-xs shrink-0 tabular-nums ${isExp ? 'bg-teal-600 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'}`}>{idx + 1}</div>
                                     <div className="min-w-0">
                                         <h4 className="font-black text-slate-800 dark:text-slate-200 text-sm uppercase tracking-tight leading-snug mb-1">{mat.name || 'VẬT TƯ MỚI'}</h4>
-                                        <p className="text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase tabular-nums">Quy cách: {mat.deliveryQty} {mat.unit}</p>
+                                        <div className="flex items-center gap-2 flex-wrap tabular-nums">
+                                            {mat.materialCode && (
+                                                <span className="text-[10px] font-bold font-mono text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-900/30 px-2 py-0.5 rounded border border-blue-200 dark:border-blue-800">{mat.materialCode}</span>
+                                            )}
+                                            <p className="text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase">Quy cách: {mat.deliveryQty} {mat.unit}</p>
+                                        </div>
                                     </div>
                                 </div>
                                 <span className="min-w-[44px] min-h-[44px] lg:min-w-[36px] lg:min-h-[36px] flex items-center justify-center shrink-0">

@@ -3174,7 +3174,71 @@ export async function softDeleteDefectLibraryRecord(id: string, actorId?: string
 }
 
 // --- MATERIALS (M08 - STRICTLY READ-ONLY) ---
-export async function getMaterialsReadOnly(search: string = '', page: number = 1, limit: number = 50) {
+export async function getMaterialsReadOnly(
+  search: string = '',
+  page: number = 1,
+  limit: number = 50,
+  options?: { codes?: string[] }
+) {
+  const selectCols = `
+    id, "material", "shortText", "orderUnit", "orderQuantity", "supplierName", "projectName",
+    "projectDefine", "purchaseDocument", "order", "deliveryDate", "Ma_Tender", "Factory_Order",
+    "materialGroupDesc", "item"
+  `;
+
+  const rawCodes = Array.isArray(options?.codes) ? options!.codes : [];
+  const normalizedCodes = Array.from(
+    new Set(rawCodes.map((c) => String(c || '').trim()).filter((c) => c.length >= 2))
+  ).slice(0, 50);
+
+  if (normalizedCodes.length > 0) {
+    const lowerCodes = normalizedCodes.map((c) => c.toLowerCase());
+    const safeLimit = Math.max(1, Math.min(Number(limit) || 200, 500));
+
+    const exactSql = `
+      SELECT ${selectCols}
+      FROM ${SCHEMA}.material
+      WHERE LOWER(TRIM(COALESCE("purchaseDocument"::text, ''))) = ANY($1)
+         OR LOWER(TRIM(COALESCE("order"::text, ''))) = ANY($1)
+         OR LOWER(TRIM(COALESCE("Factory_Order"::text, ''))) = ANY($1)
+         OR LOWER(TRIM(COALESCE("material"::text, ''))) = ANY($1)
+      ORDER BY
+        CASE
+          WHEN LOWER(TRIM(COALESCE("purchaseDocument"::text, ''))) = ANY($1) THEN 0
+          WHEN LOWER(TRIM(COALESCE("order"::text, ''))) = ANY($1) THEN 1
+          WHEN LOWER(TRIM(COALESCE("Factory_Order"::text, ''))) = ANY($1) THEN 2
+          ELSE 3
+        END ASC,
+        "item" ASC NULLS LAST,
+        id ASC
+      LIMIT $2
+    `;
+    let rows = (await query(exactSql, [lowerCodes, safeLimit])).rows;
+
+    if (rows.length === 0) {
+      const likePatterns = normalizedCodes.map((c) => `%${c}%`);
+      const fallbackSql = `
+        SELECT ${selectCols}
+        FROM ${SCHEMA}.material
+        WHERE COALESCE("purchaseDocument"::text, '') ILIKE ANY($1)
+           OR COALESCE("order"::text, '') ILIKE ANY($1)
+           OR COALESCE("Factory_Order"::text, '') ILIKE ANY($1)
+           OR COALESCE("material"::text, '') ILIKE ANY($1)
+        ORDER BY "item" ASC NULLS LAST, id ASC
+        LIMIT $2
+      `;
+      rows = (await query(fallbackSql, [likePatterns, safeLimit])).rows;
+    }
+
+    const items = rows.map((r: any) => ({
+      ...r,
+      id: String(r.id),
+      code: r.material || '',
+      name: r.shortText || '',
+    }));
+    return { items, total: items.length };
+  }
+
   const clauses: string[] = ['1=1'];
   const params: any[] = [];
   let idx = 1;
@@ -3186,8 +3250,10 @@ export async function getMaterialsReadOnly(search: string = '', page: number = 1
       "shortText" ILIKE $${idx} OR
       "supplierName" ILIKE $${idx} OR
       "purchaseDocument" ILIKE $${idx} OR
+      "order" ILIKE $${idx} OR
       "Factory_Order" ILIKE $${idx} OR
       "Ma_Tender" ILIKE $${idx} OR
+      "projectDefine" ILIKE $${idx} OR
       "projectName" ILIKE $${idx}
     )`);
     params.push(term);
@@ -3202,8 +3268,7 @@ export async function getMaterialsReadOnly(search: string = '', page: number = 1
   const [countRes, listRes] = await Promise.all([
     query(`SELECT COUNT(*)::int AS total FROM ${SCHEMA}.material ${whereSql}`, params),
     query(
-      `SELECT id, "material", "shortText", "orderUnit", "orderQuantity", "supplierName", "projectName",
-              "purchaseDocument", "deliveryDate", "Ma_Tender", "Factory_Order", "materialGroupDesc"
+      `SELECT ${selectCols}
        FROM ${SCHEMA}.material
        ${whereSql}
        ORDER BY id DESC

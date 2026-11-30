@@ -325,7 +325,13 @@ export interface ToolCalibration {
 export interface MaterialIQC {
   id: string;
   material_name?: string;
+  materialCode?: string;
+  factoryOrder?: string;
+  itemName?: string;
+  specifications?: string;
   po_number?: string;
+  poNumber?: string;
+  prNumber?: string;
   status?: string;
   scope?: string;
   projectCode?: string;
@@ -367,9 +373,13 @@ export interface Material {
   name?: string;
   code?: string;
   Ma_Tender?: string;
+  projectDefine?: string;
   projectName?: string;
   shortText?: string;
   material?: string;
+  materialGroupDesc?: string;
+  order?: string;
+  item?: number | string;
   orderQuantity?: number;
   orderUnit?: string;
   supplierName?: string;

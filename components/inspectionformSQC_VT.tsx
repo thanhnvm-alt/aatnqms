@@ -9,7 +9,7 @@ import {
   ChevronUp, History, FileCheck, Search, AlertCircle, MapPin, Locate,
   CheckSquare, Square, Info, ShieldCheck, CheckCircle, AlertTriangle, AlertOctagon
 } from 'lucide-react';
-import { fetchPlans, uploadQMSImage, uploadQMSImagesBatch, preprocessInspectionPayloadForStorage, fetchMaterials } from '../services/apiService';
+import { fetchPlans, uploadQMSImage, uploadQMSImagesBatch, preprocessInspectionPayloadForStorage, fetchMaterialsByPoCodes } from '../services/apiService';
 import { QRScannerModal } from './QRScannerModal';
 import { ImageEditorModal } from './ImageEditorModal';
 import { PersistenceService } from '../services/persistenceService';
@@ -49,7 +49,8 @@ import { SignaturePad } from './SignaturePad';
 import { Combobox, ConfirmDialog, FormAlertBanner, FormAlertState, extractFormErrorMessage } from '../src/components/qms';
 import { BookingReferenceDocsCard } from './BookingReferenceDocsCard';
 import { BookingSelectorField } from './BookingSelectorField';
-import { buildSqcPrefillFromBooking } from '../src/utils/bookingDocuments';
+import { buildSqcPrefillFromBooking, mapMaterialRowsToSqc } from '../src/utils/bookingDocuments';
+import { splitPoTokens } from '../src/utils/poTokens';
 
 export const InspectionFormSQC_VT: React.FC<InspectionFormProps> = ({ initialData, onSave, onCancel, inspections, user, templates }) => {
   const [formData, setFormData] = useState<Partial<Inspection>>({
@@ -128,15 +129,24 @@ export const InspectionFormSQC_VT: React.FC<InspectionFormProps> = ({ initialDat
       });
   };
 
+  const lastLookedUpPoRef = useRef<string>('');
+
   const handleSelectBooking = (booking: SubcontractorBooking) => {
       const tpl = templates['SQC_VT'] || templates['SQC_MAT'] || [];
       const prefill = buildSqcPrefillFromBooking(booking, 'SQC_VT', tpl);
       const hasCustomMaterials = (formData.materials || []).length > 0 && !formData.booking_id;
-      if (hasCustomMaterials && (prefill.materials || []).length > 0) {
+      if (hasCustomMaterials && ((prefill.materials || []).length > 0 || prefill.po_number)) {
           applyBookingPrefill(prefill, false);
           setPendingBookingPrefill(prefill);
       } else {
           applyBookingPrefill(prefill, (prefill.materials || []).length > 0);
+          if (prefill.po_number) {
+              void lookupAndApplyPoMaterials(prefill.po_number, {
+                  keepFallbackIfEmpty: true,
+                  suppressAlert: true,
+                  force: true,
+              });
+          }
       }
   };
 
@@ -203,8 +213,13 @@ export const InspectionFormSQC_VT: React.FC<InspectionFormProps> = ({ initialDat
 
   useEffect(() => {
     PersistenceService.hasDraft('SQC_VT', user.id).then(setHasDraft);
-    if (formData.po_number && (!formData.materials || formData.materials.length === 0)) {
-      handlePoBlur();
+    const isNewInspection = !initialData?.id;
+    if (formData.po_number && (isNewInspection || !formData.materials || formData.materials.length === 0)) {
+      void lookupAndApplyPoMaterials(formData.po_number, {
+        keepFallbackIfEmpty: (formData.materials || []).length > 0,
+        suppressAlert: true,
+        force: true,
+      });
     }
   }, []);
 
@@ -242,52 +257,53 @@ export const InspectionFormSQC_VT: React.FC<InspectionFormProps> = ({ initialDat
       );
   }, [formData.materials, matSearch]);
 
-  const handlePoBlur = async () => {
-    if (!formData.po_number || formData.po_number.length < 3) return;
+  const lookupAndApplyPoMaterials = async (
+    rawPo: string,
+    options?: { keepFallbackIfEmpty?: boolean; suppressAlert?: boolean; force?: boolean }
+  ) => {
+    const cleanRaw = String(rawPo || '').trim();
+    if (cleanRaw.length < 3) return;
+    const tokens = splitPoTokens(cleanRaw);
+    const normKey = (tokens.length > 0 ? tokens.map(t => t.toLowerCase()).join('|') : cleanRaw.toLowerCase());
+    const hasResolvedMaterials = (formData.materials || []).some(m => !(m as any).isBookingFallback);
+    if (!options?.force && lastLookedUpPoRef.current === normKey && hasResolvedMaterials) {
+      return;
+    }
+
     setIsLookupLoading(true);
     try {
-      const result = await fetchMaterials(formData.po_number);
+      const result = await fetchMaterialsByPoCodes(cleanRaw);
       if (result && result.items && result.items.length > 0) {
-        const materials = result.items as Material[];
-        const matIqc: MaterialIQC[] = materials.map(m => {
-          const hasProject = !!(m.Ma_Tender || m.projectName);
-          return {
-            id: m.id,
-            name: m.shortText || m.material,
-            category: 'Vật tư',
-            inspectType: 'AQL',
-            scope: hasProject ? 'PROJECT' : 'COMMON',
-            projectCode: m.Ma_Tender || (hasProject ? '' : 'Dùng Chung'),
-            projectName: m.projectName || (hasProject ? '' : 'VẬT TƯ KHO DÙNG CHUNG'),
-            orderQty: m.orderQuantity,
-            deliveryQty: m.orderQuantity,
-            unit: m.orderUnit,
-            criteria: [],
-            items: [],
-            inspectQty: m.orderQuantity,
-            passQty: m.orderQuantity,
-            failQty: 0,
-            images: [],
-            type: 'Material',
-            date: new Date().toISOString()
-          };
-        });
-
-        const supplier = materials[0].supplierName;
-        const firstMat = materials[0];
-        setFormData(prev => ({ 
-            ...prev, 
-            supplier: supplier || prev.supplier, 
-            ma_ct: firstMat.Ma_Tender || firstMat.projectName || prev.ma_ct,
-            materials: matIqc 
+        const mapped = mapMaterialRowsToSqc(result.items as Material[], 'SQC_VT');
+        lastLookedUpPoRef.current = normKey;
+        setFormData(prev => ({
+          ...prev,
+          supplier: mapped.supplierName || prev.supplier,
+          ma_ct: mapped.headerProjectCode || prev.ma_ct,
+          ten_ct: mapped.headerProjectName || prev.ten_ct,
+          materials: mapped.materials,
         }));
+      } else if (!options?.keepFallbackIfEmpty && !options?.suppressAlert) {
+        setFormAlert({
+          type: 'warning',
+          title: 'Tra cứu PO / PR',
+          message: 'Không tìm thấy vật tư khớp với mã PO/PR vừa nhập trong bảng material.',
+        });
       }
     } catch (e: any) {
       console.error(e);
-      setFormAlert({ type: 'warning', title: 'Tra cứu PO', message: extractFormErrorMessage(e, 'Không tìm thấy thông tin PO.') });
+      if (!options?.suppressAlert) {
+        setFormAlert({ type: 'warning', title: 'Tra cứu PO', message: extractFormErrorMessage(e, 'Không tìm thấy thông tin PO.') });
+      }
     } finally {
       setIsLookupLoading(false);
     }
+  };
+
+  const handlePoBlur = async () => {
+    await lookupAndApplyPoMaterials(formData.po_number || '', {
+      keepFallbackIfEmpty: (formData.materials || []).length > 0,
+    });
   };
 
   const lookupMaterialProject = async (code: string, matIdx: number) => {
@@ -706,7 +722,19 @@ export const InspectionFormSQC_VT: React.FC<InspectionFormProps> = ({ initialDat
                 <div className="space-y-1">
                     <label className="block text-[9px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-widest ml-1">Mã PO / Chứng từ *</label>
                     <div className="relative flex items-center">
-                        <input value={formData.po_number} onChange={e => handleInputChange('po_number', e.target.value.toUpperCase())} onBlur={handlePoBlur} className="w-full pl-3 pr-12 py-2 border border-slate-300 dark:border-slate-600 rounded-md focus:ring-1 ring-teal-500 outline-none font-bold text-xs min-h-[44px] lg:min-h-[38px] shadow-inner bg-white dark:bg-slate-900" placeholder="Mã PO..."/>
+                        <input
+                            value={formData.po_number}
+                            onChange={e => handleInputChange('po_number', e.target.value.toUpperCase())}
+                            onBlur={handlePoBlur}
+                            onKeyDown={e => {
+                                if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    void lookupAndApplyPoMaterials(formData.po_number || '', { force: true });
+                                }
+                            }}
+                            className="w-full pl-3 pr-12 py-2 border border-slate-300 dark:border-slate-600 rounded-md focus:ring-1 ring-teal-500 outline-none font-bold text-xs min-h-[44px] lg:min-h-[38px] shadow-inner bg-white dark:bg-slate-900"
+                            placeholder="Mã PO / PR..."
+                        />
                         <button onClick={() => setShowScanner(true)} className="absolute right-0.5 min-w-[44px] min-h-[44px] lg:min-w-[34px] lg:min-h-[34px] flex items-center justify-center text-slate-500 hover:text-teal-600 dark:text-slate-400 rounded-md" type="button" aria-label="Quét mã QR"><QrCode className="w-4 h-4"/></button>
                     </div>
                 </div>
@@ -863,7 +891,12 @@ export const InspectionFormSQC_VT: React.FC<InspectionFormProps> = ({ initialDat
                                             {hasCond && <span className="bg-amber-500 text-white px-2 py-0.5 rounded-full text-[7px] font-black uppercase tracking-widest shadow-sm flex items-center gap-1"><Info className="w-2.5 h-2.5"/> CĐK</span>}
                                         </div>
                                     </div>
-                                    <div className="flex items-center gap-2 mt-0.5"><span className="text-[9px] font-bold text-slate-500 dark:text-slate-400 dark:text-slate-500 uppercase bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700">SL: {mat.deliveryQty} {mat.unit}</span><span className="text-[9px] font-bold text-green-600 dark:text-green-500 uppercase border border-green-200 dark:border-green-800 bg-green-50 dark:bg-green-900/20 px-1.5 py-0.5 rounded">{passRate}% ĐẠT</span></div>
+                                    <div className="flex flex-wrap items-center gap-1.5 mt-0.5 tabular-nums">
+                                        {mat.materialCode && <span className="text-[9px] font-bold font-mono text-slate-600 dark:text-slate-300 uppercase bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700">{mat.materialCode}</span>}
+                                        {mat.projectCode && <span className="text-[9px] font-bold text-blue-700 dark:text-blue-400 uppercase bg-blue-50 dark:bg-blue-900/20 px-1.5 py-0.5 rounded border border-blue-200 dark:border-blue-800">{mat.projectCode}</span>}
+                                        <span className="text-[9px] font-bold text-slate-500 dark:text-slate-400 uppercase bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700">SL: {mat.deliveryQty} {mat.unit}</span>
+                                        <span className="text-[9px] font-bold text-green-600 dark:text-green-500 uppercase border border-green-200 dark:border-green-800 bg-green-50 dark:bg-green-900/20 px-1.5 py-0.5 rounded">{passRate}% ĐẠT</span>
+                                    </div>
                                 </div>
                             </div>
                             <div className="flex items-center gap-1.5">
@@ -1227,13 +1260,20 @@ export const InspectionFormSQC_VT: React.FC<InspectionFormProps> = ({ initialDat
         onConfirm={() => {
           if (pendingBookingPrefill) {
             applyBookingPrefill(pendingBookingPrefill, true);
+            if (pendingBookingPrefill.po_number) {
+              void lookupAndApplyPoMaterials(pendingBookingPrefill.po_number, {
+                keepFallbackIfEmpty: true,
+                suppressAlert: true,
+                force: true,
+              });
+            }
           }
           setPendingBookingPrefill(null);
         }}
         onCancel={() => setPendingBookingPrefill(null)}
       />
 
-      {showScanner && <QRScannerModal onClose={() => setShowScanner(false)} onScan={data => { handleInputChange('po_number', data); setShowScanner(false); }} />}
+      {showScanner && <QRScannerModal onClose={() => setShowScanner(false)} onScan={data => { handleInputChange('po_number', data.toUpperCase()); setShowScanner(false); void lookupAndApplyPoMaterials(data.toUpperCase(), { force: true }); }} />}
       {editorState && <ImageEditorModal images={editorState.images} initialIndex={editorState.index} onClose={() => setEditorState(null)} onSave={onImageSave} readOnly={false}/>}
       
       <input type="file" ref={fileInputRef} className="hidden" accept="image/*" multiple onChange={handleFileUpload} />

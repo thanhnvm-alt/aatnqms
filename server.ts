@@ -23,6 +23,7 @@ import {
   canInspectM03Booking,
   canViewM03RelatedSqc,
 } from './src/utils/m03Rbac.js';
+import { splitPoTokens } from './src/utils/poTokens.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1341,9 +1342,11 @@ app.delete('/api/defect-library/:id', async (req: any, res) => {
 app.get('/api/materials', async (req, res) => {
   try {
     const search = String(req.query.search || '');
+    const codesRaw = String(req.query.codes || '');
+    const codes = codesRaw.trim() ? splitPoTokens(codesRaw) : undefined;
     const page = parseInt(req.query.page as string || '1', 10);
-    const limit = parseInt(req.query.limit as string || '50', 10);
-    const result = await dbMod.getMaterialsReadOnly(search, page, limit);
+    const limit = parseInt(req.query.limit as string || (codes?.length ? '200' : '50'), 10);
+    const result = await dbMod.getMaterialsReadOnly(search, page, limit, { codes });
     res.json(result);
   } catch (err: any) {
     sendErr(res, err);

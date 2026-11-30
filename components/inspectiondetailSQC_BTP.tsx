@@ -325,8 +325,14 @@ export const InspectionDetailSQC_BTP: React.FC<InspectionDetailProps> = ({
                             <div className="flex items-center gap-3 min-w-0">
                                 <div className={`w-9 h-9 rounded-lg flex items-center justify-center font-black text-xs shrink-0 tabular-nums ${isExp ? 'bg-teal-600 text-white shadow-md' : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'}`}>{idx + 1}</div>
                                 <div className="min-w-0">
-                                    <h4 className="font-black text-slate-800 dark:text-slate-200 text-sm uppercase tracking-tight leading-snug mb-1.5">{mat.name}</h4>
+                                    <h4 className="font-black text-slate-800 dark:text-slate-200 text-sm uppercase tracking-tight leading-snug mb-1">{mat.name}</h4>
+                                    {(mat.itemName || mat.specifications || mat.category) && (
+                                        <p className="text-xs font-medium text-slate-600 dark:text-slate-300 truncate mb-1.5">{mat.itemName || mat.specifications || mat.category}</p>
+                                    )}
                                     <div className="flex items-center gap-2 flex-wrap tabular-nums">
+                                        {mat.projectCode && (
+                                            <span className="text-[10px] font-bold font-mono text-teal-700 dark:text-teal-300 uppercase bg-teal-50 dark:bg-teal-900/30 px-2 py-0.5 rounded-lg border border-teal-200 dark:border-teal-800">{mat.projectCode}</span>
+                                        )}
                                         <span className="text-[10px] font-black text-slate-500 dark:text-slate-400 uppercase bg-slate-50 dark:bg-slate-800/50 px-2 py-0.5 rounded-lg border border-slate-100 dark:border-slate-800">Quy cách: {mat.deliveryQty} {mat.unit}</span>
                                         <span className="text-[10px] font-black text-green-600 dark:text-green-400 uppercase border border-green-200 dark:border-green-800 bg-green-50 dark:bg-green-900/20 px-2 py-0.5 rounded-lg shadow-sm">{matPassRate}% ĐẠT</span>
                                     </div>

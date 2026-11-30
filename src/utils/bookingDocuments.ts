@@ -4,6 +4,7 @@ import {
   CheckItem,
   CheckStatus,
   Inspection,
+  Material,
   MaterialIQC,
   ModuleId,
   SubcontractorBooking,
@@ -670,6 +671,151 @@ export function formatUnixToGmt7Ymd(unixSeconds?: number | null): string {
   }
 }
 
+export function mapMaterialRowsToSqc(
+  rows: Material[],
+  targetType: 'SQC_VT' | 'SQC_BTP' | 'SQC_TP'
+): {
+  materials: MaterialIQC[];
+  headerProjectCode: string;
+  headerProjectName: string;
+  supplierName: string;
+} {
+  const seenIds = new Set<string>();
+  const uniqueRows: Material[] = [];
+  for (const r of rows || []) {
+    if (!r) continue;
+    const key = String(r.id || `${r.purchaseDocument || ''}::${r.material || ''}::${r.Factory_Order || ''}::${r.item || ''}`);
+    if (seenIds.has(key)) continue;
+    seenIds.add(key);
+    uniqueRows.push(r);
+  }
+
+  const projectCodes: string[] = [];
+  const projectCodeSet = new Set<string>();
+  const projectNames: string[] = [];
+  const projectNameSet = new Set<string>();
+  let supplierName = '';
+
+  const todayYmd = formatUnixToGmt7Ymd();
+
+  const materials: MaterialIQC[] = uniqueRows.map((mat, idx) => {
+    const projCode = String(mat.Ma_Tender || mat.projectDefine || '').trim();
+    const projName = String(mat.projectName || '').trim();
+    const factoryOrder = String(mat.Factory_Order || '').trim();
+    const matCode = String(mat.material || mat.code || '').trim();
+    const orderCode = String(mat.order || '').trim();
+    const shortText = String(mat.shortText || mat.name || '').trim();
+    const groupDesc = String(mat.materialGroupDesc || '').trim();
+    const poDoc = String(mat.purchaseDocument || '').trim();
+    const supp = String(mat.supplierName || '').trim();
+    const qty = Number(mat.orderQuantity) || 0;
+    const unit = String(mat.orderUnit || '').trim() || 'PCS';
+
+    if (!supplierName && supp) supplierName = supp;
+    if (projCode && !projectCodeSet.has(projCode.toUpperCase())) {
+      projectCodeSet.add(projCode.toUpperCase());
+      projectCodes.push(projCode);
+    }
+    if (projName && !projectNameSet.has(projName.toLowerCase())) {
+      projectNameSet.add(projName.toLowerCase());
+      projectNames.push(projName);
+    }
+
+    const rowId = mat.id ? `mat-${mat.id}` : `mat-${Date.now()}-${idx}`;
+    const hasProject = Boolean(projCode || projName);
+
+    if (targetType === 'SQC_VT') {
+      return {
+        id: rowId,
+        name: shortText || matCode || factoryOrder || '',
+        materialCode: matCode,
+        factoryOrder,
+        poNumber: poDoc || orderCode,
+        po_number: poDoc || orderCode,
+        category: groupDesc || 'Vật tư',
+        inspectType: 'AQL',
+        scope: hasProject ? 'PROJECT' : 'COMMON',
+        projectCode: hasProject ? projCode : 'Dùng Chung',
+        projectName: hasProject ? projName : 'VẬT TƯ KHO DÙNG CHUNG',
+        orderQty: qty,
+        deliveryQty: qty,
+        unit,
+        criteria: [],
+        items: [],
+        inspectQty: qty,
+        passQty: qty,
+        failQty: 0,
+        images: [],
+        type: 'Material',
+        date: todayYmd,
+      };
+    }
+
+    if (targetType === 'SQC_TP') {
+      return {
+        id: rowId,
+        name: factoryOrder || matCode || orderCode || shortText || '',
+        materialCode: matCode,
+        factoryOrder,
+        poNumber: poDoc || orderCode,
+        po_number: poDoc || orderCode,
+        itemName: shortText || groupDesc || '',
+        specifications: shortText || '',
+        category: '',
+        inspectType: '100%',
+        scope: hasProject ? 'PROJECT' : 'COMMON',
+        projectCode: projCode,
+        projectName: projName,
+        orderQty: qty,
+        deliveryQty: qty,
+        unit,
+        criteria: [],
+        items: [],
+        inspectQty: qty,
+        passQty: qty,
+        failQty: 0,
+        images: [],
+        type: '100%',
+        date: todayYmd,
+      };
+    }
+
+    // SQC_BTP
+    return {
+      id: rowId,
+      name: factoryOrder || matCode || orderCode || shortText || '',
+      materialCode: matCode,
+      factoryOrder,
+      poNumber: poDoc || orderCode,
+      po_number: poDoc || orderCode,
+      category: shortText || groupDesc || '',
+      itemName: shortText,
+      inspectType: '100%',
+      scope: hasProject ? 'PROJECT' : 'COMMON',
+      projectCode: projCode,
+      projectName: projName,
+      orderQty: qty,
+      deliveryQty: qty,
+      unit,
+      criteria: [],
+      items: [],
+      inspectQty: qty,
+      passQty: qty,
+      failQty: 0,
+      images: [],
+      type: '100%',
+      date: todayYmd,
+    };
+  });
+
+  return {
+    materials,
+    headerProjectCode: projectCodes.join(', '),
+    headerProjectName: projectNames.join(', '),
+    supplierName,
+  };
+}
+
 export function buildSqcPrefillFromBooking(
   booking: SubcontractorBooking,
   sqcType?: ModuleId,
@@ -704,24 +850,29 @@ export function buildSqcPrefillFromBooking(
       })
     : JSON.parse(JSON.stringify(template || []));
 
+  // Fallback materials when `material` table has no matching PO/PR rows;
+  // Intentionally do NOT write PO/PR numbers into projectCode/projectName.
   const mappedMaterials: MaterialIQC[] = hasItems
     ? booking.items!.map((it: any, idx: number) => {
         const qty = Number(it.quantity) || 1;
         const itemPoTokens = splitPoTokens([it?.poNumber, it?.po_number, it?.prNumber, it?.pr_number]);
         const itemPo = itemPoTokens.join(', ') || primaryPo;
+        const itemLabel = String(it.itemName || '').trim() || 'Hạng mục gia công';
+        const specs = String(it.specifications || '').trim();
         return {
           id: it.id || String(idx + 1),
-          name: it.itemName || 'Hạng mục gia công',
+          name: targetType === 'SQC_VT' ? itemLabel : String(it.materialCode || it.factoryOrder || itemLabel),
           category:
             targetType === 'SQC_VT'
               ? 'Vật tư'
               : targetType === 'SQC_TP'
-                ? 'Thành phẩm'
-                : 'Gia công ngoài',
-          inspectType: '100%',
-          scope: 'COMMON',
-          projectCode: itemPo,
-          projectName: itemPo ? `PO ${itemPo}` : '',
+                ? ''
+                : itemLabel,
+          itemName: itemLabel,
+          inspectType: targetType === 'SQC_VT' ? 'AQL' : '100%',
+          scope: targetType === 'SQC_VT' ? 'COMMON' : 'PROJECT',
+          projectCode: '',
+          projectName: '',
           poNumber: itemPo,
           po_number: itemPo,
           prNumber: it.prNumber || undefined,
@@ -735,7 +886,8 @@ export function buildSqcPrefillFromBooking(
           failQty: 0,
           images: [],
           type: targetType === 'SQC_VT' ? 'Material' : '100%',
-          specifications: it.specifications || '',
+          specifications: specs || itemLabel,
+          isBookingFallback: true,
         } as any as MaterialIQC;
       })
     : [];
@@ -750,8 +902,8 @@ export function buildSqcPrefillFromBooking(
     type: targetType,
     po_number: joinedPo,
     poNumber: joinedPo,
-    ma_ct: joinedPo,
-    ten_ct: joinedPo,
+    ma_ct: '',
+    ten_ct: '',
     supplier: booking.supplierName || '',
     supplierName: booking.supplierName || '',
     ma_nha_may: booking.supplierName || '',

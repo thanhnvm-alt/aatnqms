@@ -18,6 +18,7 @@ import {
   RelatedBookingsResponse,
   TraceabilityBundle
 } from '../types.js';
+import { splitPoTokens } from '../src/utils/poTokens.js';
 
 const getAuthHeaders = (): Record<string, string> => {
   try {
@@ -1307,9 +1308,23 @@ export const fetchPlansByProject = async (projectId: string): Promise<any[]> => 
   return Array.isArray(res) ? res : (res?.items || []);
 };
 
-export const fetchMaterials = async (search: string = '', page: number = 1, limit: number = 50): Promise<any> => {
+export const fetchMaterials = async (
+  search: string = '',
+  page: number = 1,
+  limit: number = 50,
+  options?: { codes?: string[] }
+): Promise<any> => {
   const params = new URLSearchParams({ search, page: page.toString(), limit: limit.toString() });
+  if (options?.codes && options.codes.length > 0) {
+    params.set('codes', options.codes.join(','));
+  }
   return apiFetch(`/api/materials?${params.toString()}`);
+};
+
+export const fetchMaterialsByPoCodes = async (rawPoOrList: string | string[]): Promise<{ items: Material[]; total: number }> => {
+  const tokens = splitPoTokens(rawPoOrList);
+  if (tokens.length === 0) return { items: [], total: 0 };
+  return fetchMaterials('', 1, 200, { codes: tokens });
 };
 
 export const saveMaterial = async (material: any) => {
