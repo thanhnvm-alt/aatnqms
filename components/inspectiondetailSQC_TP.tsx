@@ -35,8 +35,13 @@ interface InspectionDetailProps {
 
 
 export const InspectionDetailSQC_TP: React.FC<InspectionDetailProps> = ({ 
-  inspection, user, onBack, onEdit, onDelete, onApprove, onInspectionSync, onPostComment, onViewInspection, workshops = [] 
+  inspection: propsInspection, user, onBack, onEdit, onDelete, onApprove, onInspectionSync, onPostComment, onViewInspection, workshops = [] 
 }) => {
+  const [localInspection, setLocalInspection] = useState(propsInspection);
+  useEffect(() => {
+    setLocalInspection(propsInspection);
+  }, [propsInspection]);
+  const inspection = localInspection;
   const [expandedMaterial, setExpandedMaterial] = useState<string | null>(null);
   const [lightboxState, setLightboxState] = useState<{ images: string[]; index: number; context?: string } | null>(null);
   const [qrCodeUrl, setQrCodeUrl] = useState<string>('');
@@ -243,7 +248,15 @@ export const InspectionDetailSQC_TP: React.FC<InspectionDetailProps> = ({
                 </div>
             </div>
 
-            <LinkedBookingsBadgeBar inspection={inspection} currentUser={user} onViewInspection={onViewInspection} />
+            <LinkedBookingsBadgeBar 
+              inspection={inspection} 
+              currentUser={user} 
+              onViewInspection={onViewInspection} 
+              onInspectionUpdated={(updated) => {
+                setLocalInspection(updated);
+                onInspectionSync?.(updated);
+              }} 
+            />
             <div className="mt-4 empty:hidden">
               <BookingReferenceDocsCard
                 bookingCode={inspection.booking_code}

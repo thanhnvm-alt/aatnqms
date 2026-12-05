@@ -35,8 +35,13 @@ interface InspectionDetailProps {
 import { SignaturePad } from './SignaturePad';
 
 export const InspectionDetailSQC_VT: React.FC<InspectionDetailProps> = ({ 
-  inspection, user, onBack, onEdit, onDelete, onApprove, onInspectionSync, onPostComment, onViewInspection, workshops = [] 
+  inspection: propsInspection, user, onBack, onEdit, onDelete, onApprove, onInspectionSync, onPostComment, onViewInspection, workshops = [] 
 }) => {
+  const [localInspection, setLocalInspection] = useState(propsInspection);
+  useEffect(() => {
+    setLocalInspection(propsInspection);
+  }, [propsInspection]);
+  const inspection = localInspection;
   const [newComment, setNewComment] = useState('');
   const [isSubmittingComment, setIsSubmittingComment] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -268,7 +273,15 @@ export const InspectionDetailSQC_VT: React.FC<InspectionDetailProps> = ({
             </div>
 
             <div className="mb-6">
-              <LinkedBookingsBadgeBar inspection={inspection} currentUser={user} onViewInspection={onViewInspection} />
+              <LinkedBookingsBadgeBar 
+                inspection={inspection} 
+                currentUser={user} 
+                onViewInspection={onViewInspection} 
+                onInspectionUpdated={(updated) => {
+                  setLocalInspection(updated);
+                  onInspectionSync?.(updated);
+                }} 
+              />
             </div>
 
             <div className="mb-6 empty:hidden">

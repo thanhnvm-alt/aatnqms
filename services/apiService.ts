@@ -1702,3 +1702,11 @@ export const probeAllModules = async (): Promise<{ checkedAt: number; results: M
 export const clearSystemAuditErrors = async (): Promise<{ success: boolean }> => {
   return apiFetch('/api/system/audit-errors', { method: 'DELETE' });
 };
+
+export const manualAssignInspectionBooking = async (inspectionId: string, bookingId: string, bookingCode: string): Promise<any> => {
+  return apiFetch(`/api/inspections/${inspectionId}/manual-booking`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ bookingId, bookingCode })
+  });
+};

@@ -11,6 +11,7 @@ import {
   fetchRelatedBookingsForInspection,
   fetchSubcontractorBookingById,
   fetchSubcontractorBookings,
+  manualAssignInspectionBooking,
 } from '../services/apiService.js';
 import { BookingDetailModal, renderBookingStatusBadge } from './BookingDetailModal';
 import { QCAssignmentModal } from './QCAssignmentModal';
@@ -22,6 +23,7 @@ interface LinkedBookingsBadgeBarProps {
   currentUser?: User | null;
   rolesList?: any[];
   onViewInspection?: (inspectionId: string) => void;
+  onInspectionUpdated?: (updated: Inspection) => void;
   compact?: boolean;
 }
 
@@ -37,6 +39,7 @@ export const LinkedBookingsBadgeBar: React.FC<LinkedBookingsBadgeBarProps> = ({
   currentUser,
   rolesList = [],
   onViewInspection,
+  onInspectionUpdated,
   compact = false,
 }) => {
   const [bookings, setBookings] = useState<RelatedBookingSummary[]>([]);
@@ -74,17 +77,12 @@ export const LinkedBookingsBadgeBar: React.FC<LinkedBookingsBadgeBarProps> = ({
     if (!target) return;
     setIsManualSaving(true);
     try {
-      const res = await fetch(`/api/inspections/${inspection.id}/manual-booking`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ bookingId: target.id, bookingCode: target.bookingCode })
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || 'Lỗi khi gán mã Book QC thủ công');
-      }
+      const updated = await manualAssignInspectionBooking(inspection.id, target.id, target.bookingCode);
       setActionSuccess(`Đã gán thành công Mã Book QC ${target.bookingCode} cho phiếu này.`);
       setManualModalOpen(false);
+      if (updated && onInspectionUpdated) {
+        onInspectionUpdated(updated);
+      }
       await loadBookings();
     } catch (err: any) {
       setError(err?.message || 'Lỗi gán mã Book QC thủ công');

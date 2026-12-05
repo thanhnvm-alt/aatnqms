@@ -2776,8 +2776,8 @@ function hydrateFormRowToInspection(row: any, defaultType: string = 'SQC_BTP'): 
     pmSignature: row.pm_signature || extraData.pmSignature || '',
     pmName: row.pm_name || extraData.pmName || '',
     pmComment: row.pm_comment || extraData.pmComment || '',
-    booking_id: extraData.booking_id || extraData.bookingId,
-    booking_code: extraData.booking_code || extraData.bookingCode,
+    booking_id: row.booking_id || extraData.booking_id || extraData.bookingId || undefined,
+    booking_code: row.booking_code || extraData.booking_code || extraData.bookingCode || undefined,
     created_at: createdTs,
     createdAt: createdTs,
     updatedAt: updatedTs,
@@ -7165,7 +7165,17 @@ export async function manualAssignInspectionBooking(inspectionId: string, bookin
 
   for (const t of ['iqc', 'pqc', 'sqc_vt', 'sqc_btp', 'sqc_tp', 'sqc_mat', 'fqc', 'fsr', 'step', 'spr', 'site']) {
     await query(
-      `UPDATE ${SCHEMA}."forms_${t}" SET booking_id = $2, booking_code = $3, version = version + 1, updated_at = EXTRACT(EPOCH FROM NOW()) WHERE id = $1`,
+      `UPDATE ${SCHEMA}."forms_${t}" SET 
+        booking_id = $2, 
+        booking_code = $3, 
+        version = version + 1, 
+        updated_at = EXTRACT(EPOCH FROM NOW()),
+        data = CASE 
+          WHEN data IS NOT NULL AND data != '' 
+          THEN (data::jsonb || jsonb_build_object('booking_id', $2::text, 'booking_code', $3::text, 'bookingId', $2::text, 'bookingCode', $3::text))::text 
+          ELSE data 
+        END
+       WHERE id = $1`,
       [inspectionId, bookingId || null, bookingCode || null]
     ).catch(() => {});
   }
@@ -7178,6 +7188,8 @@ export async function manualAssignInspectionBooking(inspectionId: string, bookin
     oldValue: { booking_id: oldBookingId, booking_code: oldBookingCode },
     newValue: { booking_id: bookingId, booking_code: bookingCode }
   });
+
+  await syncInspectionTraceabilityIndex(inspectionId).catch(() => {});
 
   return getInspectionById(inspectionId);
 }

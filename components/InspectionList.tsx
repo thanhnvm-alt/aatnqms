@@ -1698,6 +1698,10 @@ export const InspectionList: React.FC<InspectionListProps> = ({
                                     inspection={selectedItemDesktop}
                                     currentUser={user}
                                     onViewInspection={onSelect}
+                                    onInspectionUpdated={(updated) => {
+                                      setSelectedItemDesktop(updated);
+                                      setLazyLoadedItems(prev => prev.map(item => item.id === updated.id ? updated : item));
+                                    }}
                                     compact
                                 />
                                 <TraceabilityPanel
