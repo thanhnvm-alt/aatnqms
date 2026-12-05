@@ -16,7 +16,7 @@ import {
   PackageCheck, Package, Factory, Truck, Box, ShieldCheck, MapPin,
   Calendar, RotateCcw, CheckCircle2, AlertOctagon, UserCheck, LayoutGrid, CheckSquare,
   ClipboardList, AlertTriangle, Info, User as UserIcon, CheckCircle, Image as ImageIcon,
-  CalendarDays, ArrowRight, Check, FileText, Download, Trash2, Edit, Eye
+  CalendarDays, ArrowRight, Check, FileText, Download, Trash2, Edit, Eye, FileSpreadsheet
 } from 'lucide-react';
 
 import { fetchInspectionsDates, fetchInspectionsProjects, fetchInspections } from '../services/apiService';
@@ -226,6 +226,28 @@ export const InspectionList: React.FC<InspectionListProps> = ({
   const [expandedMonths, setExpandedMonths] = useState<Set<string>>(new Set([`${new Date().getFullYear()}-${String(new Date().getMonth()+1).padStart(2, '0')}`]));
   const [expandedProjects, setExpandedProjects] = useState<Set<string>>(new Set());
   const [isFilterOpen, setIsFilterOpen] = useState(false);
+  const [showExportMenu, setShowExportMenu] = useState(false);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setShowExportMenu(false);
+      }
+    };
+    const handleKeyDownEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowExportMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleKeyDownEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleKeyDownEsc);
+    };
+  }, []);
+
   const [activeDropdown, setActiveDropdown] = useState<string | null>(null);
   const [exportingFormat, setExportingFormat] = useState<'csv' | 'xlsx' | null>(null);
   const [exportElapsedMs, setExportElapsedMs] = useState(0);
@@ -747,7 +769,10 @@ export const InspectionList: React.FC<InspectionListProps> = ({
               </div>
               
               <button 
-                onClick={() => setIsFilterOpen(!isFilterOpen)} 
+                onClick={() => {
+                  setIsFilterOpen(prev => !prev);
+                  setShowExportMenu(false);
+                }} 
                 className={`min-w-[44px] min-h-[44px] lg:min-w-[40px] lg:min-h-[40px] p-2.5 rounded-xl border transition-all active:scale-95 relative flex items-center justify-center ${isFilterOpen || isFilterActive ? 'bg-blue-600 text-white border-blue-600' : 'bg-white dark:bg-slate-900 text-slate-400 dark:text-slate-500 border-slate-200 dark:border-slate-700'}`}
               >
                 <Filter className="w-5 h-5" />
@@ -851,65 +876,54 @@ export const InspectionList: React.FC<InspectionListProps> = ({
                   </>
                 )}
                 {hasPermission(user, [], 'LIST', 'EXPORT') && (
-                  <div className="flex items-center gap-1.5">
-                    <button 
-                      onClick={() => handleExport('csv')}
+                  <div ref={exportMenuRef} className="relative">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowExportMenu(prev => !prev);
+                        setIsFilterOpen(false);
+                      }}
                       disabled={exportingFormat !== null}
-                      title="Xuất CSV Stream (Tốc độ cao, hỗ trợ dữ liệu lớn)"
-                      className="min-h-[44px] lg:min-h-[40px] px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl text-xs flex items-center gap-1.5 transition-all shadow-sm active:scale-95 disabled:opacity-50"
+                      className="inline-flex items-center justify-center gap-1.5 px-3 py-2 min-h-[44px] lg:min-h-[40px] bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer shadow-sm active:scale-95"
                     >
-                      {exportingFormat === 'csv' ? <Loader2 className="w-4 h-4 animate-spin shrink-0" /> : <Download className="w-4 h-4 shrink-0" />}
-                      <span className="hidden sm:inline tabular-nums">
-                        {exportingFormat === 'csv' ? `Đang xuất CSV (${(exportElapsedMs / 1000).toFixed(1)}s)` : 'Xuất CSV Stream'}
+                      <Download className="w-4 h-4 shrink-0" />
+                      <span className="tabular-nums">
+                        {exportingFormat !== null
+                          ? `Đang xuất (${(exportElapsedMs / 1000).toFixed(1)}s)...`
+                          : 'Tải xuống'}
                       </span>
-                      <span className="sm:hidden tabular-nums">
-                        {exportingFormat === 'csv' ? `${(exportElapsedMs / 1000).toFixed(1)}s` : 'CSV'}
-                      </span>
+                      <ChevronDown className={`w-3.5 h-3.5 transition-transform shrink-0 ${showExportMenu ? 'rotate-180' : ''}`} />
                     </button>
-                    <button 
-                      onClick={() => handleExport('xlsx')}
-                      disabled={exportingFormat !== null}
-                      title="Xuất Excel (.xlsx) tốc độ cao"
-                      className="min-h-[44px] lg:min-h-[40px] px-3 py-2 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold transition-all active:scale-95 disabled:opacity-50 flex items-center gap-1.5"
-                    >
-                      {exportingFormat === 'xlsx' ? <Loader2 className="w-4 h-4 animate-spin text-blue-600 shrink-0" /> : <Download className="w-4 h-4 text-slate-500 shrink-0" />}
-                      <span className="hidden sm:inline tabular-nums">
-                        {exportingFormat === 'xlsx' ? `Đang xuất Excel (${(exportElapsedMs / 1000).toFixed(1)}s)` : 'Excel (.xlsx)'}
-                      </span>
-                      <span className="sm:hidden tabular-nums">
-                        {exportingFormat === 'xlsx' ? `${(exportElapsedMs / 1000).toFixed(1)}s` : 'XLSX'}
-                      </span>
-                    </button>
+
+                    {showExportMenu && (
+                      <div className="absolute right-0 top-full mt-1 w-48 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-xl z-[140] p-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowExportMenu(false);
+                            handleExport('xlsx');
+                          }}
+                          className="w-full flex items-center gap-2 px-3 py-2 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                        >
+                          <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0" />
+                          <span>Xuất Excel (.xlsx)</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowExportMenu(false);
+                            handleExport('csv');
+                          }}
+                          className="w-full flex items-center gap-2 px-3 py-2 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                        >
+                          <FileText className="w-4 h-4 text-blue-600 shrink-0" />
+                          <span>Xuất CSV Stream</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
-          </div>
-
-          <div className="max-w-7xl mx-auto flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-2">
-            {(
-              [
-                { value: '' as ApprovalStageFilter, label: 'Tất cả' },
-                { value: 'WAIT_MINE' as ApprovalStageFilter, label: 'Chờ tôi duyệt' },
-                { value: 'WAIT_L1' as ApprovalStageFilter, label: 'Chờ duyệt L1' },
-                { value: 'WAIT_L2' as ApprovalStageFilter, label: 'Chờ duyệt L2' },
-              ]
-            ).map((tab) => {
-              const active = approvalStage === tab.value;
-              return (
-                <button
-                  key={tab.value || 'ALL'}
-                  type="button"
-                  onClick={() => handleSelectApprovalStage(tab.value)}
-                  className={`min-h-[44px] lg:min-h-[34px] px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 border ${
-                    active
-                      ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
-                      : 'bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
           </div>
 
           {(exportingFormat !== null || exportFeedback !== null) && (
