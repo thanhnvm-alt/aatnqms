@@ -16,6 +16,8 @@ import {
 import { BookingDetailModal, renderBookingStatusBadge } from './BookingDetailModal';
 import { QCAssignmentModal } from './QCAssignmentModal';
 import { formatBookingPoSummary } from '../src/utils/poTokens.js';
+import { Combobox, ComboboxOption } from '../src/components/qms';
+import { formatUnixToGmt7Ymd } from '../src/utils/bookingDocuments.js';
 import { Calendar, ChevronRight, RefreshCw, AlertCircle, RotateCcw, CheckCircle2, Loader2 } from 'lucide-react';
 
 interface LinkedBookingsBadgeBarProps {
@@ -33,6 +35,20 @@ const REASON_LABELS: Record<RelatedSqcMatchReason, string> = {
   PR: 'Khớp PR/FO',
   MATERIAL: 'Khớp Vật tư',
 };
+
+const STATUS_LABELS: Record<string, string> = {
+  PENDING: 'Chờ phân công',
+  ASSIGNED: 'Đã giao QC',
+  IN_PROGRESS: 'Đang kiểm tra',
+  RETURNED_FOR_SUPPLEMENT: 'Cần bổ sung / Kiểm lại',
+  COMPLETED: 'Đã nghiệm thu',
+};
+
+function formatDisplayYmdToVi(ymd: string): string {
+  const parts = ymd.split('-');
+  if (parts.length !== 3) return ymd;
+  return `${parts[2]}/${parts[1]}/${parts[0]}`;
+}
 
 export const LinkedBookingsBadgeBar: React.FC<LinkedBookingsBadgeBarProps> = ({
   inspection,
@@ -62,14 +78,61 @@ export const LinkedBookingsBadgeBar: React.FC<LinkedBookingsBadgeBarProps> = ({
     setManualModalOpen(true);
     setIsManualLoading(true);
     try {
-      const res = await fetchSubcontractorBookings({ limit: 100 });
-      setAllBookings(Array.isArray(res?.bookings) ? res.bookings : []);
+      const res = await fetchSubcontractorBookings({ limit: 200 });
+      const list = Array.isArray(res?.bookings) ? res.bookings : Array.isArray(res) ? res : [];
+      setAllBookings(list);
+      if (inspection.booking_id) {
+        setSelectedManualBookingId(inspection.booking_id);
+      } else if (inspection.booking_code) {
+        const found = list.find(b => b.bookingCode?.toLowerCase() === inspection.booking_code?.toLowerCase());
+        if (found) setSelectedManualBookingId(found.id);
+      } else {
+        setSelectedManualBookingId('');
+      }
     } catch (e) {
       console.error(e);
     } finally {
       setIsManualLoading(false);
     }
   };
+
+  const manualBookingOptions = useMemo<ComboboxOption<string>[]>(() => {
+    return allBookings.map((b) => {
+      const batchTag =
+        b.totalBatchesForPo && b.totalBatchesForPo > 1 && b.batchNumber
+          ? ` (Đợt ${b.batchNumber}/${b.totalBatchesForPo})`
+          : '';
+      const poSum = formatBookingPoSummary(b);
+      const poTag =
+        poSum.additionalCount > 0
+          ? `${poSum.primaryPo} (+${poSum.additionalCount})`
+          : poSum.primaryPo || b.poNumber || '—';
+      const dateText = b.requestedDate
+        ? formatDisplayYmdToVi(formatUnixToGmt7Ymd(b.requestedDate))
+        : '—';
+      const statusLabel =
+        STATUS_LABELS[String(b.status || '').toUpperCase()] || b.status || '';
+
+      const label = `${b.bookingCode}${batchTag} · PO: ${poTag}`;
+      const descParts = [
+        b.supplierName || '—',
+        `Ngày: ${dateText}`,
+        poSum.additionalCount > 0 ? `Đủ PO: ${poSum.allPos.join(', ')}` : null,
+        statusLabel || null,
+      ].filter(Boolean);
+
+      return {
+        value: b.id,
+        label,
+        description: descParts.join(' · '),
+      };
+    });
+  }, [allBookings]);
+
+  const selectedBookingDetail = useMemo(() => {
+    if (!selectedManualBookingId) return null;
+    return allBookings.find((b) => b.id === selectedManualBookingId) || null;
+  }, [allBookings, selectedManualBookingId]);
 
   const handleSaveManualBooking = async () => {
     if (!selectedManualBookingId) return;
@@ -415,27 +478,47 @@ export const LinkedBookingsBadgeBar: React.FC<LinkedBookingsBadgeBarProps> = ({
                 <span>Đang tải danh sách Book QC...</span>
               </div>
             ) : (
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block">Chọn Mã Booking</label>
-                <select
-                  value={selectedManualBookingId}
-                  onChange={(e) => setSelectedManualBookingId(e.target.value)}
-                  className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs text-slate-800 dark:text-slate-200"
-                >
-                  <option value="">-- Chọn lịch Book QC --</option>
-                  {allBookings.map(b => (
-                    <option key={b.id} value={b.id}>
-                      {b.bookingCode} — {b.supplierName} (PO: {b.poNumber || '---'})
-                    </option>
-                  ))}
-                </select>
+                <Combobox<string>
+                  value={selectedManualBookingId || null}
+                  onChange={(val) => setSelectedManualBookingId(val || '')}
+                  options={manualBookingOptions}
+                  placeholder="-- Chọn hoặc tìm lịch Book QC --"
+                  searchPlaceholder="Tìm Mã Book, số PO, nhà cung cấp, ngày kiểm..."
+                  emptyText="Không tìm thấy lịch Book QC phù hợp"
+                  allowClear={true}
+                  className="w-full"
+                  ariaLabel="Chọn Mã Booking"
+                />
+                {selectedBookingDetail && (
+                  <div className="p-3 rounded-xl bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/60 text-xs space-y-1 mt-2">
+                    <div className="flex items-center justify-between font-bold text-blue-900 dark:text-blue-300">
+                      <span>{selectedBookingDetail.bookingCode}</span>
+                      <span className="text-[11px] font-semibold text-blue-700 dark:text-blue-400">
+                        PO: {selectedBookingDetail.poNumber || '—'}
+                      </span>
+                    </div>
+                    <div className="text-slate-600 dark:text-slate-300 text-[11px] truncate">
+                      NCC: {selectedBookingDetail.supplierName || '—'}
+                    </div>
+                    {selectedBookingDetail.requestedDate && (
+                      <div className="text-slate-500 dark:text-slate-400 text-[10px]">
+                        Ngày kiểm: {formatDisplayYmdToVi(formatUnixToGmt7Ymd(selectedBookingDetail.requestedDate))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setManualModalOpen(false)}
-                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300"
+                onClick={() => {
+                  setManualModalOpen(false);
+                  setSelectedManualBookingId('');
+                }}
+                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
               >
                 Hủy
               </button>

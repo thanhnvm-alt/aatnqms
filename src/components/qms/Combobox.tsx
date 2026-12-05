@@ -198,7 +198,7 @@ export function Combobox<T extends string = string>({
                         : 'text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
                     }`}
                   >
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <div className="truncate">{opt.label}</div>
                       {opt.description && (
                         <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
