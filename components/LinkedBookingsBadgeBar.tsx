@@ -7,14 +7,15 @@ import {
   User,
 } from '../types.js';
 import { canViewM03, canAssignM03Booking } from '../src/utils/m03Rbac.js';
-import {
+import { 
   fetchRelatedBookingsForInspection,
   fetchSubcontractorBookingById,
+  fetchSubcontractorBookings,
 } from '../services/apiService.js';
 import { BookingDetailModal, renderBookingStatusBadge } from './BookingDetailModal';
 import { QCAssignmentModal } from './QCAssignmentModal';
 import { formatBookingPoSummary } from '../src/utils/poTokens.js';
-import { Calendar, ChevronRight, RefreshCw, AlertCircle, RotateCcw, CheckCircle2 } from 'lucide-react';
+import { Calendar, ChevronRight, RefreshCw, AlertCircle, RotateCcw, CheckCircle2, Loader2 } from 'lucide-react';
 
 interface LinkedBookingsBadgeBarProps {
   inspection: Inspection;
@@ -45,6 +46,52 @@ export const LinkedBookingsBadgeBar: React.FC<LinkedBookingsBadgeBarProps> = ({
   const [activeBooking, setActiveBooking] = useState<SubcontractorBooking | null>(null);
   const [openingBookingId, setOpeningBookingId] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
+
+  // Manual assignment state for Admin / Manager
+  const [manualModalOpen, setManualModalOpen] = useState(false);
+  const [allBookings, setAllBookings] = useState<SubcontractorBooking[]>([]);
+  const [selectedManualBookingId, setSelectedManualBookingId] = useState('');
+  const [isManualLoading, setIsManualLoading] = useState(false);
+  const [isManualSaving, setIsManualSaving] = useState(false);
+  const isManagerial = currentUser?.role === 'ADMIN' || currentUser?.role === 'MANAGER';
+
+  const handleOpenManualModal = async () => {
+    setManualModalOpen(true);
+    setIsManualLoading(true);
+    try {
+      const res = await fetchSubcontractorBookings({ limit: 100 });
+      setAllBookings(Array.isArray(res?.bookings) ? res.bookings : []);
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setIsManualLoading(false);
+    }
+  };
+
+  const handleSaveManualBooking = async () => {
+    if (!selectedManualBookingId) return;
+    const target = allBookings.find(b => b.id === selectedManualBookingId);
+    if (!target) return;
+    setIsManualSaving(true);
+    try {
+      const res = await fetch(`/api/inspections/${inspection.id}/manual-booking`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bookingId: target.id, bookingCode: target.bookingCode })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || 'Lỗi khi gán mã Book QC thủ công');
+      }
+      setActionSuccess(`Đã gán thành công Mã Book QC ${target.bookingCode} cho phiếu này.`);
+      setManualModalOpen(false);
+      await loadBookings();
+    } catch (err: any) {
+      setError(err?.message || 'Lỗi gán mã Book QC thủ công');
+    } finally {
+      setIsManualSaving(false);
+    }
+  };
 
   // Single-level QCAssignmentModal state (mutually exclusive with BookingDetailModal)
   const [assignModalOpen, setAssignModalOpen] = useState(false);
@@ -177,15 +224,26 @@ export const LinkedBookingsBadgeBar: React.FC<LinkedBookingsBadgeBarProps> = ({
             <span>Booking QC Liên Kết ({bookings.length})</span>
           </div>
 
-          <button
-            type="button"
-            onClick={() => loadBookings()}
-            disabled={isLoading}
-            className="min-h-[44px] lg:min-h-[32px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-            Làm mới
-          </button>
+          <div className="flex items-center gap-1.5">
+            {isManagerial && (
+              <button
+                type="button"
+                onClick={handleOpenManualModal}
+                className="min-h-[44px] lg:min-h-[32px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Gán Book QC
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => loadBookings()}
+              disabled={isLoading}
+              className="min-h-[44px] lg:min-h-[32px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+              Làm mới
+            </button>
+          </div>
         </div>
 
         {actionSuccess && (
@@ -347,6 +405,55 @@ export const LinkedBookingsBadgeBar: React.FC<LinkedBookingsBadgeBarProps> = ({
           await loadBookings();
         }}
       />
+
+      {manualModalOpen && (
+        <div className="fixed inset-0 z-[150] flex items-center justify-center bg-black/50 p-4 animate-in fade-in">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-5 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-4">
+            <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 uppercase">Gán Mã Book QC Thủ Công (Admin / Manager)</h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">Chọn lịch Book QC trong hệ thống để liên kết trực tiếp vào phiếu kiểm tra này. Thao tác sẽ được ghi log Audit Trail.</p>
+            {isManualLoading ? (
+              <div className="py-8 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
+                <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
+                <span>Đang tải danh sách Book QC...</span>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block">Chọn Mã Booking</label>
+                <select
+                  value={selectedManualBookingId}
+                  onChange={(e) => setSelectedManualBookingId(e.target.value)}
+                  className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs text-slate-800 dark:text-slate-200"
+                >
+                  <option value="">-- Chọn lịch Book QC --</option>
+                  {allBookings.map(b => (
+                    <option key={b.id} value={b.id}>
+                      {b.bookingCode} — {b.supplierName} (PO: {b.poNumber || '---'})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setManualModalOpen(false)}
+                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveManualBooking}
+                disabled={!selectedManualBookingId || isManualSaving}
+                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold disabled:opacity-50 flex items-center gap-1.5"
+              >
+                {isManualSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Xác nhận gán
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 };

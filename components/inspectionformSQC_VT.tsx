@@ -585,6 +585,10 @@ export const InspectionFormSQC_VT: React.FC<InspectionFormProps> = ({ initialDat
         setFormAlert({ type: 'warning', title: 'Thiếu thông tin', message: 'Vui lòng nhập Mã PO và Nhà cung cấp.' });
         return;
     }
+    if (!formData.booking_id && !formData.booking_code && !(formData as any).bookingId && !(formData as any).bookingCode) {
+        setFormAlert({ type: 'warning', title: 'Thiếu Mã Book QC', message: 'Vui lòng chọn Mã Book QC từ lịch M03 trước khi lưu hoặc gửi phiếu nghiệm thu SQC.' });
+        return;
+    }
     if (!formData.signature) {
         setFormAlert({ type: 'warning', title: 'Thiếu chữ ký', message: 'QC bắt buộc phải ký tên xác nhận báo cáo.' });
         return;

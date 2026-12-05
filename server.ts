@@ -842,6 +842,22 @@ app.get('/api/inspections', async (req: any, res) => {
   }
 });
 
+app.post('/api/inspections/:id/manual-booking', async (req: any, res) => {
+  try {
+    const authUser = req.authUser;
+    if (!authUser || (authUser.role !== 'ADMIN' && authUser.role !== 'MANAGER' && !dbMod.hasServerPermission(authUser, 'ADMIN', 'ALL'))) {
+      return res.status(403).json({ error: 'Chỉ có Quản lý (MANAGER) hoặc Admin mới có quyền gán mã Book QC thủ công.' });
+    }
+    const { bookingId, bookingCode, booking_id, booking_code } = req.body || {};
+    const bId = bookingId || booking_id;
+    const bCode = bookingCode || booking_code;
+    const updated = await dbService.manualAssignInspectionBooking(req.params.id, bId, bCode, authUser);
+    res.json(updated);
+  } catch (err: any) {
+    sendErr(res, err);
+  }
+});
+
 app.get('/api/export/inspections', async (req: any, res) => {
   const startedAt = Date.now();
   try {

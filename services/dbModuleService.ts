@@ -3515,3 +3515,5 @@ export async function getPlansList(filters: { projectId?: string; search?: strin
   }
   return { items, total: Number(countRes.rows[0]?.total || items.length) };
 }
+
+

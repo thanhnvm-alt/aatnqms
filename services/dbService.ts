@@ -7143,3 +7143,41 @@ export async function getSupplierMaterials(name: string) {
 
 
 
+
+export async function manualAssignInspectionBooking(inspectionId: string, bookingId: string, bookingCode: string, actor: any) {
+  if (!actor || (actor.role !== 'ADMIN' && actor.role !== 'MANAGER')) {
+    throw Object.assign(new Error('Chỉ có Quản lý (MANAGER) hoặc Admin mới có quyền gán mã Book QC thủ công.'), { statusCode: 403 });
+  }
+
+  const existingRes = await query(`SELECT id, type, booking_id, booking_code FROM ${SCHEMA}.inspections WHERE id = $1 LIMIT 1`, [inspectionId]);
+  const row = existingRes.rows[0];
+  if (!row) {
+    throw Object.assign(new Error('Không tìm thấy phiếu kiểm tra.'), { statusCode: 404 });
+  }
+
+  const oldBookingId = row.booking_id;
+  const oldBookingCode = row.booking_code;
+
+  await query(
+    `UPDATE ${SCHEMA}.inspections SET booking_id = $2, booking_code = $3, version = version + 1, updated_at = EXTRACT(EPOCH FROM NOW()) WHERE id = $1`,
+    [inspectionId, bookingId || null, bookingCode || null]
+  );
+
+  for (const t of ['iqc', 'pqc', 'sqc_vt', 'sqc_btp', 'sqc_tp', 'sqc_mat', 'fqc', 'fsr', 'step', 'spr', 'site']) {
+    await query(
+      `UPDATE ${SCHEMA}."forms_${t}" SET booking_id = $2, booking_code = $3, version = version + 1, updated_at = EXTRACT(EPOCH FROM NOW()) WHERE id = $1`,
+      [inspectionId, bookingId || null, bookingCode || null]
+    ).catch(() => {});
+  }
+
+  await writeAuditLog({
+    userId: actor.id || actor.email,
+    action: 'MANUAL_ASSIGN_SQC_BOOKING',
+    entityType: 'INSPECTION',
+    entityId: inspectionId,
+    oldValue: { booking_id: oldBookingId, booking_code: oldBookingCode },
+    newValue: { booking_id: bookingId, booking_code: bookingCode }
+  });
+
+  return getInspectionById(inspectionId);
+}
