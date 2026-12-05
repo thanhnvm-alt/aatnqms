@@ -148,3 +148,55 @@ export function computeSupplierMismatchWarnings(
 
   return warnings;
 }
+
+const SUPPLIER_LEGAL_STOP_WORDS = new Set([
+  'cong', 'ty', 'cty', 'tnhh', 'cp', 'co', 'phan', 'mtv', 'tm', 'dv', 'sx', 'xd', 'xnk',
+  'thuong', 'mai', 'dich', 'vu', 'san', 'xuat', 'xay', 'dung', 'nhap', 'khau',
+  'ltd', 'inc', 'corp', 'jsc', 'company', 'viet', 'nam', 'vn',
+]);
+
+const SUPPLIER_DESCRIPTOR_WORDS = new Set([
+  'go', 'noi', 'that', 'ttnt', 'trang', 'tri', 'furniture', 'metal', 'do',
+]);
+
+export function extractSupplierIdentityCore(raw?: string | null): string {
+  const ascii = String(raw || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'd')
+    .toLowerCase()
+    .replace(/&/g, ' va ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  if (!ascii) return '';
+  const words = ascii.split(/\s+/).filter(Boolean);
+  const withoutLegal = words.filter((w) => !SUPPLIER_LEGAL_STOP_WORDS.has(w));
+  const baseWords = withoutLegal.length > 0 ? withoutLegal : words;
+  const coreWords = baseWords.filter((w) => !SUPPLIER_DESCRIPTOR_WORDS.has(w));
+  return (coreWords.length > 0 ? coreWords : baseWords).join(' ');
+}
+
+export function areBookingAndSqcSuppliersCompatible(
+  bookingSupplierName?: string | null,
+  bookingSupplierId?: string | null,
+  sqcSupplier?: string | null
+): boolean {
+  const rawBkId = String(bookingSupplierId || '').trim().toLowerCase();
+  const rawSqcSup = String(sqcSupplier || '').trim().toLowerCase();
+  if (!rawSqcSup || (!String(bookingSupplierName || '').trim() && !rawBkId)) {
+    return false;
+  }
+  if (rawBkId && rawBkId === rawSqcSup) {
+    return true;
+  }
+  const coreA = extractSupplierIdentityCore(bookingSupplierName);
+  const coreB = extractSupplierIdentityCore(sqcSupplier);
+  if (!coreA || !coreB) return false;
+  if (coreA === coreB) return true;
+  const paddedA = ` ${coreA} `;
+  const paddedB = ` ${coreB} `;
+  if (coreB.replace(/\s+/g, '').length >= 3 && paddedA.includes(paddedB)) return true;
+  if (coreA.replace(/\s+/g, '').length >= 3 && paddedB.includes(paddedA)) return true;
+  return false;
+}
+

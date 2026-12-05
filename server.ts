@@ -31,7 +31,18 @@ const __dirname = path.dirname(__filename);
 const UPLOAD_DIR = storageService.UPLOAD_DIR;
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
+
+process.on('unhandledRejection', (reason: any) => {
+  console.error('⚠️ Unhandled Promise Rejection:', reason?.stack || reason?.message || reason);
+});
+
+process.on('uncaughtException', (err: any) => {
+  console.error('🚨 Uncaught Exception:', err?.stack || err?.message || err);
+  if (err?.code === 'EADDRINUSE') {
+    process.exit(1);
+  }
+});
 
 app.use(express.json({ limit: '15mb' }));
 app.use(express.urlencoded({ extended: true, limit: '15mb' }));
@@ -2737,15 +2748,20 @@ app.use('/api', (req, res) => {
 });
 
 async function startServer() {
+  let createViteServerFn: ((opts: any) => Promise<any>) | null = null;
+  if (process.env.NODE_ENV !== 'production') {
+    const viteMod = await import('vite');
+    createViteServerFn = viteMod.createServer;
+  }
+
   try {
     await runMigrations();
   } catch (migErr) {
     console.warn('⚠️ Startup migration warning:', migErr);
   }
 
-  if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
+  if (createViteServerFn) {
+    const vite = await createViteServerFn({
       server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
@@ -2758,28 +2774,45 @@ async function startServer() {
   }
 
   const server = http.createServer(app);
-  server.listen(PORT, () => {
+  server.listen(PORT, '0.0.0.0', () => {
     console.log(`🚀 QMS Server v3.1.0 running on http://localhost:${PORT}`);
-    dbService.syncSuppliersFromBookings().then((res) => {
-      console.log(`📦 Synced supplier contact details from bookings: ${res.updatedCount || 0} updated.`);
-    }).catch((err) => {
-      console.warn('Failed initial supplier sync:', err);
-    });
-    dbService.syncMissingInspectionsFromForms().then((res) => {
-      console.log(`📋 Synced missing forms -> inspections: ${res.inserted} inserted, ${res.updated} po_number updated.`);
-      return dbService.backfillInspectionExportColumns(1000, 150);
-    }).then((bfRes) => {
-      if (bfRes && bfRes.updated > 0) {
-        console.log(`⚡ Backfilled M05 export cache columns on ${bfRes.updated} inspections rows.`);
+    // Defer and serialize background DB maintenance so Vite pre-warming & initial requests never contend for memory/DB pool
+    const runStartupBackfills = async () => {
+      try {
+        const supRes = await dbService.syncSuppliersFromBookings();
+        if (supRes.updatedCount > 0) {
+          console.log(`📦 Synced supplier contact details from bookings: ${supRes.updatedCount} updated.`);
+        }
+      } catch (err) {
+        console.warn('Failed initial supplier sync:', err);
       }
-    }).catch((err) => {
-      console.warn('Failed initial forms->inspections sync/backfill:', err);
-    });
-    backfillTraceabilityIndex().then((count) => {
-      console.log(`🔎 Backfilled inspection_traceability_index: ${count} index entries ensured.`);
-    }).catch((err) => {
-      console.warn('Failed initial traceability index backfill:', err);
-    });
+
+      try {
+        const formSyncRes = await dbService.syncMissingInspectionsFromForms();
+        if (formSyncRes.inserted > 0 || formSyncRes.updated > 0) {
+          console.log(`📋 Synced missing forms -> inspections: ${formSyncRes.inserted} inserted, ${formSyncRes.updated} po_number updated.`);
+        }
+        const bfRes = await dbService.backfillInspectionExportColumns(1000, 150);
+        if (bfRes && bfRes.updated > 0) {
+          console.log(`⚡ Backfilled M05 export cache columns on ${bfRes.updated} inspections rows.`);
+        }
+      } catch (err) {
+        console.warn('Failed initial forms->inspections sync/backfill:', err);
+      }
+
+      try {
+        const count = await backfillTraceabilityIndex();
+        if (count > 0) {
+          console.log(`🔎 Backfilled inspection_traceability_index: ${count} index entries ensured.`);
+        }
+      } catch (err) {
+        console.warn('Failed initial traceability index backfill:', err);
+      }
+    };
+
+    setTimeout(() => {
+      void runStartupBackfills();
+    }, 10000);
   });
 }
 

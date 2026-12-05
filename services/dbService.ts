@@ -13,6 +13,7 @@ import {
   collectBookingAllPoTokens,
   MAX_BOOKING_PO_TOKENS,
   MAX_BOOKING_PO_TOKEN_LEN,
+  areBookingAndSqcSuppliersCompatible,
 } from '../src/utils/poTokens.js';
 import {
   SubcontractorBooking,
@@ -129,6 +130,9 @@ interface BookingSyncCandidate {
   bookingCode: string;
   poNumber: string;
   prNumber?: string;
+  supplierId?: string;
+  supplierName?: string;
+  sqcType?: string;
   requestedDate?: number;
   status: string;
   requesterId?: string;
@@ -139,6 +143,7 @@ interface BookingSyncCandidate {
   rejectionReason?: string;
   manualStatusOverride?: boolean;
   manualOverrideAt?: number;
+  rolledBackMismatchedSqcIds?: string[];
   items?: any[];
 }
 
@@ -193,10 +198,26 @@ function evaluateBookingSyncFromSqc(
   const isManualOverrideActive = Boolean(booking.manualStatusOverride);
   const manualAt = Number(booking.manualOverrideAt || 0);
 
+  const rolledBackSet = new Set(
+    (Array.isArray(booking.rolledBackMismatchedSqcIds) ? booking.rolledBackMismatchedSqcIds : [])
+      .map((x) => String(x || '').trim())
+      .filter(Boolean)
+  );
+
+  // Exclude previously rolled-back mismatched reports unless NOW explicitly linked to this booking.
+  const safeOwnReports = ownReports.filter((s) => {
+    const explicitlyLinked = Boolean(
+      (s.bookingId && s.bookingId === booking.id) ||
+      (s.bookingCode && bCodeLower && String(s.bookingCode).trim().toLowerCase() === bCodeLower)
+    );
+    if (explicitlyLinked) return true;
+    return !rolledBackSet.has(s.id);
+  });
+
   // If this booking was manually assigned PASS/FAIL, preserve manual status across reloads & auto-reconcile
   // until a NEW SQC report is explicitly linked to this booking after the manual override timestamp.
   const effectiveOwnReports = isManualOverrideActive
-    ? ownReports.filter((s) => {
+    ? safeOwnReports.filter((s) => {
         const explicitlyLinked = Boolean(
           (s.bookingId && s.bookingId === booking.id) ||
           (s.bookingCode && bCodeLower && String(s.bookingCode).trim().toLowerCase() === bCodeLower)
@@ -205,7 +226,7 @@ function evaluateBookingSyncFromSqc(
         const ts = Number(s.updatedAt || s.createdAt || 0);
         return ts > manualAt;
       })
-    : ownReports;
+    : safeOwnReports;
 
   const matchingSub = subInspRows.filter((si: any) => {
     const linked =
@@ -430,11 +451,294 @@ async function persistEvaluatedBookingUpdates(
   }
 }
 
+function findPersistedSqcMismatchReason(
+  booking: {
+    id: string;
+    bookingCode: string;
+    supplierId?: string | null;
+    supplierName?: string | null;
+    lastSqcId?: string | null;
+    manualStatusOverride?: boolean;
+  },
+  sqcById: Map<string, SqcLightRow>
+): string | null {
+  if (booking.manualStatusOverride) return null;
+  const lastSqcId = String(booking.lastSqcId || '').trim();
+  if (!lastSqcId) return null;
+  const sqc = sqcById.get(lastSqcId);
+  if (!sqc) return null;
+
+  const bkCodeLower = String(booking.bookingCode || '').trim().toLowerCase();
+  const sBookingId = String(sqc.bookingId || '').trim();
+  const sBookingCodeLower = String(sqc.bookingCode || '').trim().toLowerCase();
+  const hasExplicitSqcBooking = Boolean(sBookingId || sBookingCodeLower);
+
+  if (hasExplicitSqcBooking) {
+    const matchesThisBooking =
+      (sBookingId && sBookingId === booking.id) ||
+      (sBookingCodeLower && bkCodeLower && sBookingCodeLower === bkCodeLower);
+    if (!matchesThisBooking) {
+      return `SQC ${lastSqcId} gắn trực tiếp Book khác (${sqc.bookingCode || sqc.bookingId})`;
+    }
+    return null;
+  }
+
+  const supplierOk = areBookingAndSqcSuppliersCompatible(
+    booking.supplierName,
+    booking.supplierId,
+    sqc.supplier
+  );
+  if (!supplierOk) {
+    return `SQC ${lastSqcId} thuộc nhà cung cấp khác (${sqc.supplier || 'không rõ'})`;
+  }
+  return null;
+}
+
+const SYNC_ROLLBACK_ACTIONS = new Set([
+  'AUTO_SYNC_BOOKING_FROM_SQC',
+  'RECONCILE_COMPLETE_BOOKING',
+  'RECONCILE_RETURN_BOOKING',
+  'RECONCILE_PROGRESS_BOOKING',
+  'ROLLBACK_MISMATCHED_SQC_SYNC',
+]);
+
+const ALLOWED_BOOKING_RESTORE_STATUSES = new Set([
+  'PENDING',
+  'ASSIGNED',
+  'RETURNED_FOR_SUPPLEMENT',
+  'IN_PROGRESS',
+]);
+
+async function rollbackSingleMismatchedBookingRow(params: {
+  id: string;
+  bookingCode: string;
+  supplierName?: string | null;
+  assignedQcId?: string | null;
+  assignedQcName?: string | null;
+  oldStatus: string;
+  extraData: Record<string, any>;
+  lastSqcId: string;
+  mismatchReason: string;
+  nowTs?: number;
+}): Promise<{
+  restoredStatus: SubcontractorBooking['status'];
+  clearedAutoReason: boolean;
+  rolledBackMismatchedSqcIds: string[];
+  updatedAt: number;
+}> {
+  const nowTs = params.nowTs || Math.floor(Date.now() / 1000);
+  let restoredStatus: SubcontractorBooking['status'] =
+    String(params.assignedQcId || '').trim() || String(params.assignedQcName || '').trim()
+      ? 'ASSIGNED'
+      : 'PENDING';
+
+  try {
+    const alRes = await query(
+      `SELECT action, old_value, new_value
+       FROM ${SCHEMA}.audit_logs
+       WHERE entity_id = $1
+       ORDER BY timestamp DESC
+       LIMIT 30`,
+      [params.id]
+    );
+    for (const al of alRes.rows) {
+      const action = String(al.action || '').toUpperCase();
+      if (SYNC_ROLLBACK_ACTIONS.has(action)) {
+        const oldSt = String(al.old_value?.status || '').toUpperCase().trim();
+        if (ALLOWED_BOOKING_RESTORE_STATUSES.has(oldSt)) {
+          restoredStatus = oldSt as SubcontractorBooking['status'];
+        }
+        continue;
+      }
+      const newSt = String(al.new_value?.status || '').toUpperCase().trim();
+      if (ALLOWED_BOOKING_RESTORE_STATUSES.has(newSt)) {
+        restoredStatus = newSt as SubcontractorBooking['status'];
+        break;
+      }
+    }
+  } catch (alErr) {
+    console.warn('Audit log lookup warning during rollback:', alErr);
+  }
+
+  const existingRej = String(params.extraData?.rejectionReason || '');
+  const wasAutoFailReason =
+    existingRej.includes(params.lastSqcId) ||
+    existingRej.includes('KHÔNG ĐẠT / FAIL');
+
+  const rolledBackMismatchedSqcIds = Array.from(
+    new Set(
+      [
+        params.extraData?.rolledBackMismatchedSqcId,
+        ...(Array.isArray(params.extraData?.rolledBackMismatchedSqcIds)
+          ? params.extraData.rolledBackMismatchedSqcIds
+          : []),
+        params.lastSqcId,
+      ]
+        .map((v) => String(v || '').trim())
+        .filter(Boolean)
+    )
+  );
+
+  const patchPayload: Record<string, any> = {
+    sqcResult: null,
+    lastSqcId: null,
+    lastSqcStatus: null,
+    lastSqcUpdatedAt: null,
+    rolledBackMismatchedSqcId: params.lastSqcId,
+    rolledBackMismatchedSqcIds,
+    rolledBackAt: nowTs,
+    ...(wasAutoFailReason ? { rejectionReason: '' } : {}),
+  };
+
+  await query(
+    `UPDATE ${SCHEMA}.subcontractor_bookings
+     SET status = $1,
+         version = COALESCE(version, 1) + 1,
+         updated_at = $2,
+         data = COALESCE(data, '{}'::jsonb) || $3::jsonb
+     WHERE id = $4 AND deleted_at IS NULL`,
+    [restoredStatus, nowTs, JSON.stringify(patchPayload), params.id]
+  );
+
+  await writeAuditLog({
+    userId: 'system-rollback',
+    action: 'ROLLBACK_MISMATCHED_SQC_SYNC',
+    entityType: 'subcontractor_booking',
+    entityId: params.id,
+    oldValue: {
+      status: params.oldStatus,
+      sqc_result: params.extraData?.sqcResult || null,
+      last_sqc_id: params.lastSqcId,
+      booking_code: params.bookingCode,
+      supplier_name: params.supplierName || '',
+    },
+    newValue: {
+      status: restoredStatus,
+      sqc_result: null,
+      last_sqc_id: null,
+      booking_code: params.bookingCode,
+      reason: params.mismatchReason,
+    },
+  });
+
+  return {
+    restoredStatus,
+    clearedAutoReason: wasAutoFailReason,
+    rolledBackMismatchedSqcIds,
+    updatedAt: nowTs,
+  };
+}
+
+export async function rollbackMismatchedSqcBookings(): Promise<{
+  rolledBackCount: number;
+  rolledBackBookings: Array<{
+    id: string;
+    bookingCode: string;
+    supplierName: string;
+    oldStatus: string;
+    restoredStatus: string;
+    removedSqcId: string;
+    reason: string;
+  }>;
+}> {
+  const rolledBackBookings: Array<{
+    id: string;
+    bookingCode: string;
+    supplierName: string;
+    oldStatus: string;
+    restoredStatus: string;
+    removedSqcId: string;
+    reason: string;
+  }> = [];
+
+  try {
+    const [bksRes, sqcRows] = await Promise.all([
+      query(`
+        SELECT id, booking_code, po_number, supplier_id, supplier_name, assigned_qc_id, assigned_qc_name,
+               sqc_type, requested_date, status, data
+        FROM ${SCHEMA}.subcontractor_bookings
+        WHERE deleted_at IS NULL
+          AND UPPER(COALESCE(status, '')) <> 'CANCELLED'
+          AND COALESCE(data->>'lastSqcId', '') <> ''
+          AND COALESCE(data->>'manualStatusOverride', 'false') <> 'true'
+      `),
+      fetchAllSqcLightSummaries(),
+    ]);
+
+    if (bksRes.rows.length === 0 || sqcRows.length === 0) {
+      return { rolledBackCount: 0, rolledBackBookings };
+    }
+
+    const sqcById = new Map<string, SqcLightRow>();
+    for (const s of sqcRows) {
+      if (s?.id && !sqcById.has(s.id)) {
+        sqcById.set(s.id, s);
+      }
+    }
+
+    const nowTs = Math.floor(Date.now() / 1000);
+
+    for (const row of bksRes.rows) {
+      const extraData = safeJsonParse<Record<string, any>>(row.data, {});
+      const lastSqcId = String(extraData?.lastSqcId || '').trim();
+      if (!lastSqcId) continue;
+
+      const mismatchReason = findPersistedSqcMismatchReason(
+        {
+          id: row.id,
+          bookingCode: row.booking_code,
+          supplierId: row.supplier_id,
+          supplierName: row.supplier_name,
+          lastSqcId,
+          manualStatusOverride: Boolean(extraData?.manualStatusOverride),
+        },
+        sqcById
+      );
+      if (!mismatchReason) continue;
+
+      const oldStatus = String(row.status || '').toUpperCase().trim();
+      const rb = await rollbackSingleMismatchedBookingRow({
+        id: row.id,
+        bookingCode: row.booking_code,
+        supplierName: row.supplier_name,
+        assignedQcId: row.assigned_qc_id,
+        assignedQcName: row.assigned_qc_name,
+        oldStatus,
+        extraData,
+        lastSqcId,
+        mismatchReason,
+        nowTs,
+      });
+
+      rolledBackBookings.push({
+        id: row.id,
+        bookingCode: row.booking_code,
+        supplierName: row.supplier_name || '',
+        oldStatus,
+        restoredStatus: rb.restoredStatus,
+        removedSqcId: lastSqcId,
+        reason: mismatchReason,
+      });
+    }
+
+    return {
+      rolledBackCount: rolledBackBookings.length,
+      rolledBackBookings,
+    };
+  } catch (e: any) {
+    console.warn('rollbackMismatchedSqcBookings warning:', e?.message || e);
+    return { rolledBackCount: 0, rolledBackBookings };
+  }
+}
+
 export async function reconcileSubcontractorBookings() {
   try {
+    const rollbackRes = await rollbackMismatchedSqcBookings();
+
     const [bookingsRes, sqcRows, subInspRes] = await Promise.all([
       query(`
-        SELECT id, booking_code, po_number, requested_date, status, requester_id, items_json, data
+        SELECT id, booking_code, po_number, supplier_id, supplier_name, sqc_type,
+               requested_date, status, requester_id, items_json, data
         FROM ${SCHEMA}.subcontractor_bookings
         WHERE deleted_at IS NULL AND UPPER(COALESCE(status, '')) <> 'CANCELLED'
       `),
@@ -448,11 +752,24 @@ export async function reconcileSubcontractorBookings() {
 
     const candidates: BookingSyncCandidate[] = bookingsRes.rows.map((row: any) => {
       const bExtra = safeJsonParse(row.data, {}) as any;
+      const rolledBackList = Array.from(
+        new Set(
+          [
+            bExtra?.rolledBackMismatchedSqcId,
+            ...(Array.isArray(bExtra?.rolledBackMismatchedSqcIds) ? bExtra.rolledBackMismatchedSqcIds : []),
+          ]
+            .map((v: any) => String(v || '').trim())
+            .filter(Boolean)
+        )
+      );
       return {
         id: row.id,
         bookingCode: row.booking_code,
         poNumber: row.po_number || '',
         prNumber: bExtra?.prNumber || bExtra?.pr_number || undefined,
+        supplierId: row.supplier_id || undefined,
+        supplierName: row.supplier_name || undefined,
+        sqcType: row.sqc_type || bExtra?.sqcType || 'SQC_BTP',
         requestedDate: parseInt(row.requested_date || '0', 10) || 0,
         status: String(row.status || ''),
         requesterId: row.requester_id || undefined,
@@ -463,6 +780,7 @@ export async function reconcileSubcontractorBookings() {
         rejectionReason: bExtra?.rejectionReason || undefined,
         manualStatusOverride: Boolean(bExtra?.manualStatusOverride),
         manualOverrideAt: bExtra?.manualOverrideAt ? parseInt(bExtra.manualOverrideAt, 10) : undefined,
+        rolledBackMismatchedSqcIds: rolledBackList,
         items: safeJsonParse(row.items_json, []),
       };
     });
@@ -499,6 +817,8 @@ export async function reconcileSubcontractorBookings() {
       updatedCount: updates.length,
       completedCount: completedBookings.length,
       rejectedCount: rejectedBookings.length,
+      rolledBackCount: rollbackRes.rolledBackCount,
+      rolledBackBookings: rollbackRes.rolledBackBookings,
       completedBookings,
       rejectedBookings,
     };
@@ -514,11 +834,11 @@ export async function getSubcontractorBookings(filters: any = {}) {
       SELECT
         id,
         ROW_NUMBER() OVER (
-          PARTITION BY LOWER(TRIM(po_number))
+          PARTITION BY LOWER(TRIM(po_number)), LOWER(TRIM(COALESCE(NULLIF(supplier_id, ''), supplier_name, '')))
           ORDER BY created_at ASC, id ASC
         )::INT AS batch_number,
         COUNT(*) OVER (
-          PARTITION BY LOWER(TRIM(po_number))
+          PARTITION BY LOWER(TRIM(po_number)), LOWER(TRIM(COALESCE(NULLIF(supplier_id, ''), supplier_name, '')))
         )::INT AS total_batches_for_po
       FROM ${SCHEMA}.subcontractor_bookings
       WHERE deleted_at IS NULL
@@ -625,8 +945,26 @@ export async function getSubcontractorBookings(filters: any = {}) {
   ]);
 
   const bookingPrExtras = new Map<string, string | undefined>();
+  const bookingExtraDataMap = new Map<string, Record<string, any>>();
+  const bookingRolledBackMap = new Map<string, string[]>();
   let bookings: SubcontractorBooking[] = res.rows.map((row: any): SubcontractorBooking => {
     const extraData = safeJsonParse(row.data, {}) as any;
+    bookingExtraDataMap.set(row.id, extraData);
+    bookingRolledBackMap.set(
+      row.id,
+      Array.from(
+        new Set(
+          [
+            extraData?.rolledBackMismatchedSqcId,
+            ...(Array.isArray(extraData?.rolledBackMismatchedSqcIds)
+              ? extraData.rolledBackMismatchedSqcIds
+              : []),
+          ]
+            .map((v: any) => String(v || '').trim())
+            .filter(Boolean)
+        )
+      )
+    );
     const prExtra = extraData.prNumber || extraData.pr_number || undefined;
     bookingPrExtras.set(row.id, prExtra);
     const parsedItems = safeJsonParse<SubcontractorBookingItem[]>(row.items_json, []);
@@ -688,6 +1026,11 @@ export async function getSubcontractorBookings(filters: any = {}) {
   });
 
   if (bookings.length > 0 && (lightSqcRows.length > 0 || subInspRes.rows.length > 0)) {
+    const sqcById = new Map<string, SqcLightRow>();
+    for (const s of lightSqcRows) {
+      if (s?.id && !sqcById.has(s.id)) sqcById.set(s.id, s);
+    }
+
     const allBookingPoTokens = Array.from(new Set(
       bookings.flatMap(b => collectBookingAllPoTokens({ poNumber: b.poNumber, poNumbers: b.poNumbers, items: b.items }))
     ));
@@ -700,12 +1043,56 @@ export async function getSubcontractorBookings(filters: any = {}) {
     const nowTs = Math.floor(Date.now() / 1000);
 
     for (const bk of bookings) {
+      // Read-time self-healing: if lastSqcId belongs to another booking or conflicting supplier, roll back immediately
+      if (String(bk.status || '').toUpperCase() !== 'CANCELLED' && bk.lastSqcId && !bk.manualStatusOverride) {
+        const mismatchReason = findPersistedSqcMismatchReason(
+          {
+            id: bk.id,
+            bookingCode: bk.bookingCode,
+            supplierId: bk.supplierId,
+            supplierName: bk.supplierName,
+            lastSqcId: bk.lastSqcId,
+            manualStatusOverride: bk.manualStatusOverride,
+          },
+          sqcById
+        );
+        if (mismatchReason) {
+          try {
+            const rb = await rollbackSingleMismatchedBookingRow({
+              id: bk.id,
+              bookingCode: bk.bookingCode,
+              supplierName: bk.supplierName,
+              assignedQcId: bk.assignedQcId,
+              assignedQcName: bk.assignedQcName,
+              oldStatus: String(bk.status || '').toUpperCase().trim(),
+              extraData: bookingExtraDataMap.get(bk.id) || {},
+              lastSqcId: String(bk.lastSqcId).trim(),
+              mismatchReason,
+              nowTs,
+            });
+            bk.status = rb.restoredStatus;
+            bk.sqcResult = undefined;
+            bk.lastSqcId = undefined;
+            bk.lastSqcStatus = undefined;
+            if (rb.clearedAutoReason) bk.rejectionReason = '';
+            bk.version = (bk.version || 1) + 1;
+            bk.updatedAt = rb.updatedAt;
+            bookingRolledBackMap.set(bk.id, rb.rolledBackMismatchedSqcIds);
+          } catch (rbErr) {
+            console.warn('Read-time rollback warning:', rbErr);
+          }
+        }
+      }
+
       const { evaluated, summary } = evaluateBookingSyncFromSqc(
         {
           id: bk.id,
           bookingCode: bk.bookingCode,
           poNumber: bk.poNumber,
           prNumber: bookingPrExtras.get(bk.id),
+          supplierId: bk.supplierId,
+          supplierName: bk.supplierName,
+          sqcType: bk.sqcType,
           requestedDate: bk.requestedDate,
           status: bk.status,
           requesterId: bk.requesterId,
@@ -716,6 +1103,7 @@ export async function getSubcontractorBookings(filters: any = {}) {
           rejectionReason: bk.rejectionReason,
           manualStatusOverride: bk.manualStatusOverride,
           manualOverrideAt: bk.manualOverrideAt,
+          rolledBackMismatchedSqcIds: bookingRolledBackMap.get(bk.id) || [],
           items: bk.items,
         },
         lightSqcRows,
@@ -773,11 +1161,11 @@ export async function getSubcontractorBookingById(id: string): Promise<Subcontra
        SELECT
          id,
          ROW_NUMBER() OVER (
-           PARTITION BY LOWER(TRIM(po_number))
+           PARTITION BY LOWER(TRIM(po_number)), LOWER(TRIM(COALESCE(NULLIF(supplier_id, ''), supplier_name, '')))
            ORDER BY created_at ASC, id ASC
          )::INT AS batch_number,
          COUNT(*) OVER (
-           PARTITION BY LOWER(TRIM(po_number))
+           PARTITION BY LOWER(TRIM(po_number)), LOWER(TRIM(COALESCE(NULLIF(supplier_id, ''), supplier_name, '')))
          )::INT AS total_batches_for_po
        FROM ${SCHEMA}.subcontractor_bookings
        WHERE deleted_at IS NULL
@@ -826,7 +1214,7 @@ export async function getSubcontractorBookingById(id: string): Promise<Subcontra
     items: parsedItems,
   });
   const supplierMismatchWarnings = sanitizeSupplierMismatchWarnings(extraData.supplierMismatchWarnings);
-  return {
+  const bookingObj: SubcontractorBooking = {
     id: row.id,
     bookingCode: row.booking_code,
     poId: row.po_id,
@@ -874,6 +1262,53 @@ export async function getSubcontractorBookingById(id: string): Promise<Subcontra
     batchNumber: row.batch_number ? Number(row.batch_number) : undefined,
     totalBatchesForPo: row.total_batches_for_po ? Number(row.total_batches_for_po) : undefined,
   };
+
+  if (
+    String(bookingObj.status || '').toUpperCase() !== 'CANCELLED' &&
+    bookingObj.lastSqcId &&
+    !bookingObj.manualStatusOverride
+  ) {
+    try {
+      const sqcLite = await fetchSingleSqcSummaryById(bookingObj.lastSqcId);
+      if (sqcLite) {
+        const mismatchReason = findPersistedSqcMismatchReason(
+          {
+            id: bookingObj.id,
+            bookingCode: bookingObj.bookingCode,
+            supplierId: bookingObj.supplierId,
+            supplierName: bookingObj.supplierName,
+            lastSqcId: bookingObj.lastSqcId,
+            manualStatusOverride: bookingObj.manualStatusOverride,
+          },
+          new Map([[sqcLite.id, sqcLite]])
+        );
+        if (mismatchReason) {
+          const rb = await rollbackSingleMismatchedBookingRow({
+            id: bookingObj.id,
+            bookingCode: bookingObj.bookingCode,
+            supplierName: bookingObj.supplierName,
+            assignedQcId: bookingObj.assignedQcId,
+            assignedQcName: bookingObj.assignedQcName,
+            oldStatus: String(bookingObj.status || '').toUpperCase().trim(),
+            extraData,
+            lastSqcId: bookingObj.lastSqcId,
+            mismatchReason,
+          });
+          bookingObj.status = rb.restoredStatus;
+          bookingObj.sqcResult = undefined;
+          bookingObj.lastSqcId = undefined;
+          bookingObj.lastSqcStatus = undefined;
+          if (rb.clearedAutoReason) bookingObj.rejectionReason = '';
+          bookingObj.version = (bookingObj.version || 1) + 1;
+          bookingObj.updatedAt = rb.updatedAt;
+        }
+      }
+    } catch (rbErr) {
+      console.warn('getSubcontractorBookingById read-time rollback warning:', rbErr);
+    }
+  }
+
+  return bookingObj;
 }
 
 export async function updateSubcontractorBooking(
@@ -2208,6 +2643,30 @@ function normalizeCodeToken(val: any): string {
     .trim();
 }
 
+function normalizeSqcTypeKey(val?: string | null): 'SQC_VT' | 'SQC_BTP' | 'SQC_TP' | '' {
+  const up = String(val || '').trim().toUpperCase().replace(/-/g, '_');
+  if (!up) return '';
+  if (up === 'SQC_VT' || up === 'SQC_MAT' || up === 'SQC_MATERIAL') return 'SQC_VT';
+  if (up === 'SQC_BTP') return 'SQC_BTP';
+  if (up === 'SQC_TP') return 'SQC_TP';
+  return up.startsWith('SQC') ? (up as any) : '';
+}
+
+// Supplier normalization helpers live in ../src/utils/poTokens.js (shared across backend & SQC forms)
+
+function isReportExplicitlyLinkedToAnotherBooking(
+  report: { bookingId?: string; bookingCode?: string },
+  booking: { id: string; bookingCode: string }
+): boolean {
+  const rBookingId = String(report.bookingId || '').trim();
+  const rBookingCode = String(report.bookingCode || '').trim().toLowerCase();
+  if (!rBookingId && !rBookingCode) return false;
+  const bkCodeLower = String(booking.bookingCode || '').trim().toLowerCase();
+  const matchesId = Boolean(rBookingId && rBookingId === booking.id);
+  const matchesCode = Boolean(rBookingCode && bkCodeLower && rBookingCode === bkCodeLower);
+  return !(matchesId || matchesCode);
+}
+
 function inferFormTablesForId(id: string): string[] {
   const upper = id.toUpperCase();
   if (upper.startsWith('SQC-VT')) return ['forms_sqc_vt', 'forms_sqc_mat', 'forms_sqc_btp', 'forms_sqc_tp'];
@@ -2663,6 +3122,108 @@ async function getSqcLightTableColumns(tableName: string): Promise<Set<string>> 
   }
 }
 
+async function fetchSingleSqcSummaryById(sqcId: string): Promise<SqcLightRow | null> {
+  const cleanId = String(sqcId || '').trim();
+  if (!cleanId) return null;
+  const candidateFormTables = ['forms_sqc_vt', 'forms_sqc_mat', 'forms_sqc_btp', 'forms_sqc_tp'];
+  const ordered = [
+    ...inferFormTablesForId(cleanId).filter((t) => candidateFormTables.includes(t)),
+    ...candidateFormTables,
+  ];
+  const seenTables = new Set<string>();
+
+  for (const table of ordered) {
+    if (seenTables.has(table)) continue;
+    seenTables.add(table);
+    try {
+      const cols = await getSqcLightTableColumns(table);
+      if (cols.size === 0) continue;
+      const colOrNull = (name: string) => (cols.has(name) ? name : `NULL::text AS ${name}`);
+      const hasData = cols.has('data');
+      const whereParts = [
+        `id = $1`,
+        `UPPER(COALESCE(status, '')) <> 'DELETED'`,
+        ...(cols.has('deleted_at') ? ['deleted_at IS NULL'] : []),
+      ];
+      const r = await query(
+        `SELECT id,
+                ${colOrNull('type')},
+                ${colOrNull('supplier')},
+                ${colOrNull('ma_nha_may')},
+                ${colOrNull('booking_id')},
+                ${colOrNull('booking_code')},
+                ${colOrNull('status')},
+                ${hasData ? `substring(data from '"booking_?[cC]ode"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS b_code,
+                ${hasData ? `substring(data from '"booking_?[iI]d"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS b_id,
+                ${hasData ? `COALESCE(NULLIF(substring(data from '"supplierName"[[:space:]]*:[[:space:]]*"([^"]+)"'), ''), NULLIF(substring(data from '"supplier"[[:space:]]*:[[:space:]]*"([^"]+)"'), ''))` : 'NULL::text'} AS supplier_json
+         FROM ${SCHEMA}."${table}"
+         WHERE ${whereParts.join(' AND ')}
+         LIMIT 1`,
+        [cleanId]
+      );
+      if (r.rows.length > 0) {
+        const row = r.rows[0];
+        return {
+          id: row.id,
+          type: row.type || table.replace('forms_', '').toUpperCase(),
+          supplier: String(row.supplier || row.supplier_json || row.ma_nha_may || '').trim() || undefined,
+          status: row.status || 'pending',
+          bookingId: row.booking_id || row.b_id || undefined,
+          bookingCode: row.booking_code || row.b_code || undefined,
+          sourceTable: table,
+        };
+      }
+    } catch {
+      // continue to next candidate table
+    }
+  }
+
+  try {
+    const cols = await getSqcLightTableColumns('inspections');
+    if (cols.size > 0) {
+      const colOrNull = (name: string) => (cols.has(name) ? name : `NULL::text AS ${name}`);
+      const hasData = cols.has('data');
+      const whereParts = [
+        `id = $1`,
+        `UPPER(COALESCE(type, '')) LIKE 'SQC%'`,
+        `UPPER(COALESCE(status, '')) <> 'DELETED'`,
+        ...(cols.has('deleted_at') ? ['deleted_at IS NULL'] : []),
+      ];
+      const r = await query(
+        `SELECT id,
+                ${colOrNull('type')},
+                ${colOrNull('ma_nha_may')},
+                ${colOrNull('booking_id')},
+                ${colOrNull('booking_code')},
+                ${colOrNull('status')},
+                ${hasData ? `substring(data from '"booking_?[cC]ode"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS b_code,
+                ${hasData ? `substring(data from '"booking_?[iI]d"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS b_id,
+                ${hasData ? `COALESCE(NULLIF(substring(data from '"supplierName"[[:space:]]*:[[:space:]]*"([^"]+)"'), ''), NULLIF(substring(data from '"supplier"[[:space:]]*:[[:space:]]*"([^"]+)"'), ''))` : 'NULL::text'} AS supplier_json
+         FROM ${SCHEMA}.inspections
+         WHERE ${whereParts.join(' AND ')}
+         LIMIT 1`,
+        [cleanId]
+      );
+      if (r.rows.length > 0) {
+        const row = r.rows[0];
+        return {
+          id: row.id,
+          type: row.type || 'SQC_BTP',
+          supplier: String(row.supplier_json || row.ma_nha_may || '').trim() || undefined,
+          status: row.status || 'pending',
+          bookingId: row.booking_id || row.b_id || undefined,
+          bookingCode: row.booking_code || row.b_code || undefined,
+          sourceTable: 'inspections',
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return null;
+}
+
 // Fast parallel lightweight scan across SQC tables avoiding large image/data blobs
 async function fetchAllSqcLightSummaries(): Promise<SqcLightRow[]> {
   const mapRow = (row: any, defaultType: string, sourceTable: string): SqcLightRow => {
@@ -2690,7 +3251,7 @@ async function fetchAllSqcLightSummaries(): Promise<SqcLightRow[]> {
       maCt: row.ma_ct || undefined,
       tenCt: row.ten_ct || undefined,
       tenHangMuc: row.ten_hang_muc || undefined,
-      supplier: row.supplier || row.ma_nha_may || undefined,
+      supplier: String(row.supplier || row.supplier_json || row.ma_nha_may || '').trim() || undefined,
       workshop: row.workshop || undefined,
       inspectorName: row.inspector_name || row.inspector || row.insp_name_json || undefined,
       date: displayDate,
@@ -2704,8 +3265,8 @@ async function fetchAllSqcLightSummaries(): Promise<SqcLightRow[]> {
       failedQuantity: failedQty,
       hasJsonFail: Boolean(row.has_json_fail),
       summary: row.summary || undefined,
-      bookingId: row.b_id || undefined,
-      bookingCode: row.b_code || undefined,
+      bookingId: row.booking_id || row.b_id || undefined,
+      bookingCode: row.booking_code || row.b_code || undefined,
       sourceTable,
     };
   };
@@ -2735,6 +3296,8 @@ async function fetchAllSqcLightSummaries(): Promise<SqcLightRow[]> {
              ${colOrNull('supplier')},
              ${colOrNull('workshop')},
              ${colOrNull('ma_nha_may')},
+             ${colOrNull('booking_id')},
+             ${colOrNull('booking_code')},
              ${colOrNull('status')},
              ${colOrNull('date')},
              ${colOrNull('inspection_date')},
@@ -2752,6 +3315,7 @@ async function fetchAllSqcLightSummaries(): Promise<SqcLightRow[]> {
              ${colOrNull('inspector_name')},
              ${hasData ? `substring(data from '"booking_?[cC]ode"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS b_code,
              ${hasData ? `substring(data from '"booking_?[iI]d"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS b_id,
+             ${hasData ? `COALESCE(NULLIF(substring(data from '"supplierName"[[:space:]]*:[[:space:]]*"([^"]+)"'), ''), NULLIF(substring(data from '"supplier"[[:space:]]*:[[:space:]]*"([^"]+)"'), ''))` : 'NULL::text'} AS supplier_json,
              ${hasData ? `substring(data from '"pr_?[nN]umber"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS pr_num,
              ${hasData ? `substring(data from '"po_?[nN]umber"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS po_num_json,
              ${hasData ? `substring(data from '"inspector[nN]ame"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS insp_name_json,
@@ -2768,6 +3332,7 @@ async function fetchAllSqcLightSummaries(): Promise<SqcLightRow[]> {
     const cols = await getSqcLightTableColumns('inspections');
     if (cols.size === 0) return null;
     const colOrNull = (name: string, cast = 'text') => (cols.has(name) ? name : `NULL::${cast} AS ${name}`);
+    const hasData = cols.has('data');
     const whereClauses = [
       `UPPER(COALESCE(type, '')) LIKE 'SQC%'`,
       `UPPER(COALESCE(status, '')) <> 'DELETED'`,
@@ -2781,8 +3346,11 @@ async function fetchAllSqcLightSummaries(): Promise<SqcLightRow[]> {
              ${colOrNull('ma_ct')},
              ${colOrNull('ten_ct')},
              ${colOrNull('ten_hang_muc')},
+             ${colOrNull('supplier')},
              ${colOrNull('workshop')},
              ${colOrNull('ma_nha_may')},
+             ${colOrNull('booking_id')},
+             ${colOrNull('booking_code')},
              ${colOrNull('status')},
              ${colOrNull('date')},
              ${colOrNull('score')},
@@ -2791,7 +3359,10 @@ async function fetchAllSqcLightSummaries(): Promise<SqcLightRow[]> {
              ${colOrNull('inspected_qty', 'numeric')},
              ${colOrNull('passed_qty', 'numeric')},
              ${colOrNull('failed_qty', 'numeric')},
-             ${colOrNull('created_by')}
+             ${colOrNull('created_by')},
+             ${hasData ? `substring(data from '"booking_?[cC]ode"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS b_code,
+             ${hasData ? `substring(data from '"booking_?[iI]d"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS b_id,
+             ${hasData ? `COALESCE(NULLIF(substring(data from '"supplierName"[[:space:]]*:[[:space:]]*"([^"]+)"'), ''), NULLIF(substring(data from '"supplier"[[:space:]]*:[[:space:]]*"([^"]+)"'), ''))` : 'NULL::text'} AS supplier_json
       FROM ${SCHEMA}.inspections
       WHERE ${whereClauses.join(' AND ')}
       ORDER BY created_at DESC NULLS LAST
@@ -2848,7 +3419,16 @@ async function fetchAllSqcLightSummaries(): Promise<SqcLightRow[]> {
 type SqcReportWithDateYmd = RelatedSqcReport & { dateYmd?: string; updatedAt?: number; hasJsonFail?: boolean };
 
 function matchBookingAgainstSqcRows(
-  booking: { id: string; bookingCode: string; poNumber: string; poNumbers?: string[]; prNumber?: string; items?: any[] },
+  booking: {
+    id: string;
+    bookingCode: string;
+    poNumber: string;
+    poNumbers?: string[];
+    prNumber?: string;
+    supplierId?: string;
+    supplierName?: string;
+    items?: any[];
+  },
   sqcRows: SqcLightRow[],
   bridge: ErpPoPrBridge
 ): {
@@ -2942,6 +3522,11 @@ function matchBookingAgainstSqcRows(
       reasons.add('BOOKING');
     }
 
+    // Never link a report that explicitly belongs to a different Book QC
+    if (!reasons.has('BOOKING') && isReportExplicitlyLinkedToAnotherBooking(row, booking)) {
+      continue;
+    }
+
     if (
       matchesTokenSet(row.poNumber, poLowerSet, poNormSet) ||
       matchesTokenSet(row.maCt, poLowerSet, poNormSet)
@@ -2966,6 +3551,13 @@ function matchBookingAgainstSqcRows(
     }
 
     if (reasons.size === 0) continue;
+
+    // Isolate cross-supplier shared PR/PO clutter: without explicit Book QC link, require compatible non-empty supplier
+    if (!reasons.has('BOOKING') && (booking.supplierName || booking.supplierId)) {
+      if (!row.supplier || !areBookingAndSqcSuppliersCompatible(booking.supplierName, booking.supplierId, row.supplier)) {
+        continue;
+      }
+    }
 
     reports.push({
       id: row.id,
@@ -3013,11 +3605,19 @@ function matchBookingAgainstSqcRows(
 }
 
 function filterStrictReportsForBooking(
-  booking: { id: string; bookingCode: string; requestedDate?: number },
+  booking: {
+    id: string;
+    bookingCode: string;
+    requestedDate?: number;
+    supplierId?: string;
+    supplierName?: string;
+    sqcType?: string;
+  },
   reports: SqcReportWithDateYmd[]
 ): SqcReportWithDateYmd[] {
   const bookingCodeLower = String(booking.bookingCode || '').trim().toLowerCase();
   const bookingDateYmd = toGmt7Ymd(booking.requestedDate);
+  const bookingSqcTypeNorm = normalizeSqcTypeKey(booking.sqcType);
 
   return reports.filter((r) => {
     const rBookingId = String(r.bookingId || '').trim();
@@ -3031,19 +3631,42 @@ function filterStrictReportsForBooking(
       );
     }
 
-    // Strict reconciliation for unlinked / pre-23/11/2026 SQC reports (single or multi-batch):
+    // Strict 4-factor reconciliation for unlinked SQC reports:
     // 1) Must match PO or PR (direct or via ERP bridge)
-    // 2) Book QC inspection date (requestedDate, GMT+7) === SQC inspection date (GMT+7)
     const hasPoOrPr = r.matchReasons.includes('PO') || r.matchReasons.includes('PR');
     if (!hasPoOrPr) return false;
 
+    // 2) Book QC inspection date (requestedDate, GMT+7) === SQC inspection date (GMT+7)
     const sqcDateYmd = r.dateYmd || toGmt7Ymd(r.date || r.createdAt);
-    return Boolean(bookingDateYmd && sqcDateYmd && bookingDateYmd === sqcDateYmd);
+    if (!bookingDateYmd || !sqcDateYmd || bookingDateYmd !== sqcDateYmd) return false;
+
+    // 3) Normalized Supplier MUST match (never auto-sync across different or missing suppliers)
+    if (!areBookingAndSqcSuppliersCompatible(booking.supplierName, booking.supplierId, r.supplier)) {
+      return false;
+    }
+
+    // 4) SQC type MUST match (SQC_VT ≡ SQC_MAT, SQC_BTP, SQC_TP)
+    const reportTypeNorm = normalizeSqcTypeKey(r.type);
+    if (!bookingSqcTypeNorm || !reportTypeNorm || bookingSqcTypeNorm !== reportTypeNorm) {
+      return false;
+    }
+
+    return true;
   });
 }
 
 function buildRelatedSqcSummaryForBooking(
-  booking: { id: string; bookingCode: string; poNumber: string; prNumber?: string; requestedDate?: number; items?: any[] },
+  booking: {
+    id: string;
+    bookingCode: string;
+    poNumber: string;
+    prNumber?: string;
+    supplierId?: string;
+    supplierName?: string;
+    sqcType?: string;
+    requestedDate?: number;
+    items?: any[];
+  },
   sqcRows: SqcLightRow[],
   bridge: ErpPoPrBridge
 ): RelatedSqcSummary {
@@ -3161,18 +3784,18 @@ export async function getRelatedBookingsForInspection(inspectionId: string): Pro
         SELECT
           id,
           ROW_NUMBER() OVER (
-            PARTITION BY LOWER(TRIM(po_number))
+            PARTITION BY LOWER(TRIM(po_number)), LOWER(TRIM(COALESCE(NULLIF(supplier_id, ''), supplier_name, '')))
             ORDER BY created_at ASC, id ASC
           )::INT AS batch_number,
           COUNT(*) OVER (
-            PARTITION BY LOWER(TRIM(po_number))
+            PARTITION BY LOWER(TRIM(po_number)), LOWER(TRIM(COALESCE(NULLIF(supplier_id, ''), supplier_name, '')))
           )::INT AS total_batches_for_po
         FROM ${SCHEMA}.subcontractor_bookings
         WHERE deleted_at IS NULL
           AND UPPER(COALESCE(status, '')) <> 'CANCELLED'
           AND TRIM(COALESCE(po_number, '')) <> ''
       )
-      SELECT sb.id, sb.booking_code, sb.po_number, sb.supplier_name, sb.requested_date,
+      SELECT sb.id, sb.booking_code, sb.po_number, sb.supplier_id, sb.supplier_name, sb.requested_date,
              sb.assigned_qc_name, sb.status, sb.sqc_type, sb.items_json, sb.data,
              br.batch_number, br.total_batches_for_po
       FROM ${SCHEMA}.subcontractor_bookings sb
@@ -3204,6 +3827,8 @@ export async function getRelatedBookingsForInspection(inspectionId: string): Pro
     ...(Array.isArray(insp.items) ? insp.items.flatMap((it: any) => [it?.name, it?.itemName]) : [])
   ].map(x => String(x || '').trim().toLowerCase()).filter(x => x.length >= 5);
 
+  const inspSupplier = String(insp.supplierName || insp.supplier || insp.ma_nha_may || '').trim();
+  const hasExplicitBooking = Boolean(insp.booking_id || insp.booking_code);
   const matchedBookings: RelatedBookingSummary[] = [];
 
   for (const row of bookingsRes.rows) {
@@ -3251,6 +3876,14 @@ export async function getRelatedBookingsForInspection(inspectionId: string): Pro
     }
 
     if (reasons.size === 0) continue;
+
+    // Show ONLY bookings matching explicit Book QC or compatible non-empty Supplier (exclude cross-supplier PR matches)
+    const isExplicitBookingMatch = reasons.has('BOOKING');
+    if (!isExplicitBookingMatch) {
+      if (!inspSupplier || !areBookingAndSqcSuppliersCompatible(row.supplier_name, row.supplier_id, inspSupplier)) {
+        continue;
+      }
+    }
 
     matchedBookings.push({
       id: row.id,
@@ -4786,49 +5419,99 @@ export async function syncSuppliersFromBookings(): Promise<{ success: boolean; u
       }
     }
 
-    let updatedCount = 0;
-    for (const [, agg] of grouped) {
-      if (!agg.address && !agg.contact_person && !agg.phone) continue;
-
-      const beforeRes = await query(
-        `SELECT id, version FROM ${SCHEMA}.suppliers WHERE deleted_at IS NULL AND ${SUPPLIER_NORM_NAME_SQL} = $1 LIMIT 1`,
-        [agg.name.toLowerCase()]
-      );
-      const prevRow = beforeRes.rows[0] || null;
-
-      const saved = await upsertSupplier(
-        {
-          name: agg.name,
-          address: agg.address || undefined,
-          contact_person: agg.contact_person || undefined,
-          phone: agg.phone || undefined,
-        },
-        'SYSTEM',
-        {
-          preferExistingIfNewer: true,
-          sourceUpdatedAt: agg.latestTs,
-        }
-      );
-
-      if (!prevRow || Number(saved.version || 1) !== Number(prevRow.version || 1)) {
-        updatedCount++;
-      }
-
-      // Align any bookings matching this supplier name whose supplier_id is missing or pointing to a deleted supplier
-      await query(
-        `UPDATE ${SCHEMA}.subcontractor_bookings sb
-         SET supplier_id = $1
+    // Preload active suppliers and booking names that actually need supplier_id relinking (avoids ~200 sequential DB queries on warm boot)
+    const [existingSuppliersRes, unlinkedRes] = await Promise.all([
+      query(
+        `SELECT id, code, name, address, contact_person, phone, email, category, status, version, updated_at
+         FROM ${SCHEMA}.suppliers
+         WHERE deleted_at IS NULL`
+      ),
+      query(
+        `SELECT DISTINCT LOWER(TRIM(REGEXP_REPLACE(COALESCE(sb.supplier_name, ''), '[[:space:]]+', ' ', 'g'))) AS norm_name
+         FROM ${SCHEMA}.subcontractor_bookings sb
          WHERE sb.deleted_at IS NULL
-           AND LOWER(TRIM(REGEXP_REPLACE(COALESCE(sb.supplier_name, ''), '[[:space:]]+', ' ', 'g'))) = $2
+           AND sb.supplier_name IS NOT NULL
+           AND TRIM(sb.supplier_name) <> ''
            AND (
              sb.supplier_id IS NULL
              OR NOT EXISTS (
                SELECT 1 FROM ${SCHEMA}.suppliers s
                WHERE s.id = sb.supplier_id AND s.deleted_at IS NULL
              )
-           )`,
-        [saved.id, agg.name.toLowerCase()]
-      );
+           )`
+      ),
+    ]);
+
+    const suppliersByNorm = new Map<string, any>();
+    for (const s of existingSuppliersRes.rows) {
+      const k = normalizeSupplierName(s.name).toLowerCase();
+      if (k && !suppliersByNorm.has(k)) {
+        suppliersByNorm.set(k, s);
+      }
+    }
+    const needsRelinkSet = new Set<string>(
+      unlinkedRes.rows.map((r: any) => String(r.norm_name || '').trim()).filter(Boolean)
+    );
+
+    let updatedCount = 0;
+    for (const [key, agg] of grouped) {
+      if (!agg.address && !agg.contact_person && !agg.phone) continue;
+
+      const prevRow = suppliersByNorm.get(key) || null;
+      let targetSupplierId = prevRow?.id ? String(prevRow.id) : '';
+      let needsUpsert = !prevRow;
+
+      if (prevRow) {
+        const existingUpdatedAt = Number(prevRow.updated_at || 0);
+        const canOverwrite = agg.latestTs > existingUpdatedAt;
+        const fieldWouldChange = (inc: string, cur: any) => {
+          const curStr = String(cur ?? '').trim();
+          if (!inc) return false;
+          if (!curStr) return true;
+          return canOverwrite && inc !== curStr;
+        };
+        needsUpsert =
+          fieldWouldChange(agg.address, prevRow.address) ||
+          fieldWouldChange(agg.contact_person, prevRow.contact_person) ||
+          fieldWouldChange(agg.phone, prevRow.phone);
+      }
+
+      if (needsUpsert) {
+        const saved = await upsertSupplier(
+          {
+            name: agg.name,
+            address: agg.address || undefined,
+            contact_person: agg.contact_person || undefined,
+            phone: agg.phone || undefined,
+          },
+          'SYSTEM',
+          {
+            preferExistingIfNewer: true,
+            sourceUpdatedAt: agg.latestTs,
+          }
+        );
+        targetSupplierId = saved.id;
+        if (!prevRow || Number(saved.version || 1) !== Number(prevRow.version || 1)) {
+          updatedCount++;
+        }
+      }
+
+      if (targetSupplierId && (!prevRow || needsRelinkSet.has(key))) {
+        await query(
+          `UPDATE ${SCHEMA}.subcontractor_bookings sb
+           SET supplier_id = $1
+           WHERE sb.deleted_at IS NULL
+             AND LOWER(TRIM(REGEXP_REPLACE(COALESCE(sb.supplier_name, ''), '[[:space:]]+', ' ', 'g'))) = $2
+             AND (
+               sb.supplier_id IS NULL
+               OR NOT EXISTS (
+                 SELECT 1 FROM ${SCHEMA}.suppliers s
+                 WHERE s.id = sb.supplier_id AND s.deleted_at IS NULL
+               )
+             )`,
+          [targetSupplierId, key]
+        );
+      }
     }
     return { success: true, updatedCount };
   } catch (err: any) {

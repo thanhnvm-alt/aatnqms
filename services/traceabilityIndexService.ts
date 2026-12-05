@@ -456,19 +456,110 @@ async function flushIndexRowsBulk(rows: any[][]): Promise<void> {
   }
 }
 
-export async function backfillTraceabilityIndex(): Promise<number> {
+export async function backfillTraceabilityIndex(force = false): Promise<number> {
   if (backfillPromise) return backfillPromise;
 
   backfillPromise = (async () => {
     let totalInserted = 0;
 
-    // Step 1: Ultra-fast native SQL bulk INSERT INTO ... SELECT for top-level IPO (headcode / non-supplier ma_nha_may) and PO (po_number)
     for (const table of TRACE_FORM_TABLES) {
       try {
         const cols = await getTableColumnsSet(table);
         if (!cols.has('id')) continue;
         const defType = table.replace('forms_', '').toUpperCase();
+        const notExistsClause = force
+          ? ''
+          : ` AND NOT EXISTS (SELECT 1 FROM ${SCHEMA}.inspection_traceability_index t WHERE t.inspection_id = f.id)`;
 
+        // Step 1: Lightweight JS pass FIRST for unindexed rows containing materials_json or pr_number/booking in data
+        // Running this before SQL bulk ensures rows with both po_number and materials_json get full multi-key extraction.
+        if (cols.has('materials_json') || cols.has('data')) {
+          const matRows = await query(
+            `SELECT f.id, f.type, f.status, f.ma_ct, f.ten_ct,
+                    ${cols.has('ma_nha_may') ? 'f.ma_nha_may' : 'NULL::text AS ma_nha_may'},
+                    ${cols.has('headcode') ? 'f.headcode' : 'NULL::text AS headcode'},
+                    ${cols.has('po_number') ? 'f.po_number' : 'NULL::text AS po_number'},
+                    f.ten_hang_muc,
+                    ${cols.has('workshop') ? 'f.workshop' : 'NULL::text AS workshop'},
+                    ${cols.has('supplier') ? 'f.supplier' : 'NULL::text AS supplier'},
+                    ${cols.has('inspector') ? 'f.inspector' : 'NULL::text AS inspector'},
+                    f.date, f.score,
+                    ${cols.has('inspected_qty') ? 'f.inspected_qty' : 'NULL::numeric AS inspected_qty'},
+                    ${cols.has('passed_qty') ? 'f.passed_qty' : 'NULL::numeric AS passed_qty'},
+                    ${cols.has('failed_qty') ? 'f.failed_qty' : 'NULL::numeric AS failed_qty'},
+                    ${cols.has('summary') ? 'f.summary' : 'NULL::text AS summary'},
+                    f.created_at, f.updated_at,
+                    ${cols.has('materials_json') ? 'f.materials_json' : 'NULL::text AS materials_json'},
+                    ${cols.has('data') ? `substring(f.data from '"pr_?[nN]umber"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS pr_json,
+                    ${cols.has('data') ? `substring(f.data from '"booking_?[cC]ode"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS b_code,
+                    ${cols.has('data') ? `substring(f.data from '"booking_?[iI]d"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS b_id
+             FROM ${SCHEMA}."${table}" f
+             WHERE ${cols.has('deleted_at') ? 'f.deleted_at IS NULL AND' : ''} UPPER(COALESCE(f.status, '')) <> 'DELETED'
+               ${notExistsClause}
+               AND (
+                 ${cols.has('materials_json') ? `LENGTH(COALESCE(f.materials_json, '')) > 5` : 'FALSE'}
+                 OR ${cols.has('data') ? `COALESCE(f.data, '') ~* '"(pr_?number|booking_?id|booking_?code)"'` : 'FALSE'}
+               )`
+          );
+
+          if (matRows.rows.length > 0) {
+            const bulkRows: any[][] = [];
+            const nowTs = Math.floor(Date.now() / 1000);
+            for (const r of matRows.rows) {
+              const enriched = {
+                ...r,
+                type: r.type || defType,
+                pr_number: r.pr_json || undefined,
+                booking_id: r.b_id || undefined,
+                booking_code: r.b_code || undefined,
+              };
+              const keys = extractStrictTraceKeys(enriched);
+              if (keys.length === 0) continue;
+
+              const createdAt = parseUnixSec(r.created_at ?? r.date) ?? nowTs;
+              const updatedAt = parseUnixSec(r.updated_at) ?? nowTs;
+              const firstIpo = keys.find((k) => k.codeType === 'IPO')?.codeValue || null;
+              const firstPo = keys.find((k) => k.codeType === 'PO')?.codeValue || null;
+              const firstPr = keys.find((k) => k.codeType === 'PR')?.codeValue || null;
+
+              for (const k of keys) {
+                bulkRows.push([
+                  `${r.id}::${k.codeType}::${k.codeNorm}`,
+                  r.id,
+                  k.codeType,
+                  k.codeValue,
+                  k.codeNorm,
+                  String(enriched.type).toUpperCase(),
+                  String(r.status || 'DRAFT'),
+                  r.ma_ct || null,
+                  r.ten_ct || null,
+                  firstIpo,
+                  String(r.headcode || '').trim() || firstIpo,
+                  String(r.po_number || '').trim() || firstPo,
+                  String(enriched.pr_number || '').trim() || firstPr,
+                  r.ten_hang_muc || null,
+                  r.workshop || null,
+                  r.supplier || null,
+                  String(r.inspector || '').trim() || null,
+                  formatDisplayDateServer(r.date, createdAt),
+                  r.score !== null && r.score !== undefined ? Number(r.score) : null,
+                  r.inspected_qty !== null && r.inspected_qty !== undefined ? Number(r.inspected_qty) : null,
+                  r.passed_qty !== null && r.passed_qty !== undefined ? Number(r.passed_qty) : null,
+                  r.failed_qty !== null && r.failed_qty !== undefined ? Number(r.failed_qty) : null,
+                  r.summary || null,
+                  enriched.booking_id || null,
+                  enriched.booking_code || null,
+                  createdAt,
+                  updatedAt,
+                ]);
+              }
+            }
+            await flushIndexRowsBulk(bulkRows);
+            totalInserted += bulkRows.length;
+          }
+        }
+
+        // Step 2: Fast native SQL bulk INSERT INTO ... SELECT for remaining unindexed top-level IPO & PO rows
         const inspCol = cols.has('inspector_name')
           ? `COALESCE(NULLIF(TRIM(f.inspector_name), ''), NULLIF(TRIM(f.inspector), '')${cols.has('created_by') ? ", NULLIF(TRIM(f.created_by), '')" : ''})`
           : cols.has('inspector')
@@ -496,6 +587,12 @@ export async function backfillTraceabilityIndex(): Promise<number> {
         const dateDisplayExpr = cols.has('date')
           ? `CASE WHEN f.date::text ~ '^[0-9]+$' THEN TO_CHAR(TO_TIMESTAMP(CASE WHEN f.date::text::bigint > 100000000000 THEN f.date::text::bigint / 1000 ELSE f.date::text::bigint END) AT TIME ZONE 'Asia/Ho_Chi_Minh', 'DD/MM/YYYY') ELSE NULLIF(TRIM(f.date::text), '') END`
           : `NULL::text`;
+
+        const hasTopLevelCodeCond = [
+          cols.has('ma_nha_may') ? `COALESCE(TRIM(f.ma_nha_may), '') <> ''` : '',
+          cols.has('headcode') ? `COALESCE(TRIM(f.headcode), '') <> ''` : '',
+          cols.has('po_number') ? `COALESCE(TRIM(f.po_number), '') <> ''` : '',
+        ].filter(Boolean).join(' OR ') || 'FALSE';
 
         const sqlBulk = `
           WITH base AS (
@@ -533,6 +630,8 @@ export async function backfillTraceabilityIndex(): Promise<number> {
               ${updatedExpr} AS updated_at
             FROM ${SCHEMA}."${table}" f
             WHERE ${cols.has('deleted_at') ? 'f.deleted_at IS NULL AND' : ''} UPPER(COALESCE(f.status, '')) <> 'DELETED'
+              ${notExistsClause}
+              AND (${hasTopLevelCodeCond})
           ),
           expanded AS (
             SELECT b.*, 'IPO'::text AS code_type, TRIM(tok) AS code_value
@@ -596,90 +695,6 @@ export async function backfillTraceabilityIndex(): Promise<number> {
 
         const insRes = await query(sqlBulk);
         totalInserted += insRes.rowCount || 0;
-
-        // Step 2: Lightweight JS pass ONLY for rows containing materials_json or pr_number in data (usually < 4,000 rows total)
-        if (cols.has('materials_json') || cols.has('data')) {
-          const matRows = await query(
-            `SELECT id, type, status, ma_ct, ten_ct,
-                    ${cols.has('ma_nha_may') ? 'ma_nha_may' : 'NULL::text AS ma_nha_may'},
-                    ${cols.has('headcode') ? 'headcode' : 'NULL::text AS headcode'},
-                    ${cols.has('po_number') ? 'po_number' : 'NULL::text AS po_number'},
-                    ten_hang_muc,
-                    ${cols.has('workshop') ? 'workshop' : 'NULL::text AS workshop'},
-                    ${cols.has('supplier') ? 'supplier' : 'NULL::text AS supplier'},
-                    ${cols.has('inspector') ? 'inspector' : 'NULL::text AS inspector'},
-                    date, score,
-                    ${cols.has('inspected_qty') ? 'inspected_qty' : 'NULL::numeric AS inspected_qty'},
-                    ${cols.has('passed_qty') ? 'passed_qty' : 'NULL::numeric AS passed_qty'},
-                    ${cols.has('failed_qty') ? 'failed_qty' : 'NULL::numeric AS failed_qty'},
-                    ${cols.has('summary') ? 'summary' : 'NULL::text AS summary'},
-                    created_at, updated_at,
-                    ${cols.has('materials_json') ? 'materials_json' : 'NULL::text AS materials_json'},
-                    ${cols.has('data') ? `substring(data from '"pr_?[nN]umber"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS pr_json,
-                    ${cols.has('data') ? `substring(data from '"booking_?[cC]ode"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS b_code,
-                    ${cols.has('data') ? `substring(data from '"booking_?[iI]d"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS b_id
-             FROM ${SCHEMA}."${table}"
-             WHERE ${cols.has('deleted_at') ? 'deleted_at IS NULL AND' : ''} UPPER(COALESCE(status, '')) <> 'DELETED'
-               AND (
-                 ${cols.has('materials_json') ? `LENGTH(COALESCE(materials_json, '')) > 5` : 'FALSE'}
-                 OR ${cols.has('data') ? `COALESCE(data, '') ~* '"(pr_?number|booking_?id|booking_?code)"'` : 'FALSE'}
-               )`
-          );
-
-          const bulkRows: any[][] = [];
-          const nowTs = Math.floor(Date.now() / 1000);
-          for (const r of matRows.rows) {
-            const enriched = {
-              ...r,
-              type: r.type || defType,
-              pr_number: r.pr_json || undefined,
-              booking_id: r.b_id || undefined,
-              booking_code: r.b_code || undefined,
-            };
-            const keys = extractStrictTraceKeys(enriched);
-            if (keys.length === 0) continue;
-
-            const createdAt = parseUnixSec(r.created_at ?? r.date) ?? nowTs;
-            const updatedAt = parseUnixSec(r.updated_at) ?? nowTs;
-            const firstIpo = keys.find((k) => k.codeType === 'IPO')?.codeValue || null;
-            const firstPo = keys.find((k) => k.codeType === 'PO')?.codeValue || null;
-            const firstPr = keys.find((k) => k.codeType === 'PR')?.codeValue || null;
-
-            for (const k of keys) {
-              bulkRows.push([
-                `${r.id}::${k.codeType}::${k.codeNorm}`,
-                r.id,
-                k.codeType,
-                k.codeValue,
-                k.codeNorm,
-                String(enriched.type).toUpperCase(),
-                String(r.status || 'DRAFT'),
-                r.ma_ct || null,
-                r.ten_ct || null,
-                firstIpo,
-                String(r.headcode || '').trim() || firstIpo,
-                String(r.po_number || '').trim() || firstPo,
-                String(enriched.pr_number || '').trim() || firstPr,
-                r.ten_hang_muc || null,
-                r.workshop || null,
-                r.supplier || null,
-                String(r.inspector || '').trim() || null,
-                formatDisplayDateServer(r.date, createdAt),
-                r.score !== null && r.score !== undefined ? Number(r.score) : null,
-                r.inspected_qty !== null && r.inspected_qty !== undefined ? Number(r.inspected_qty) : null,
-                r.passed_qty !== null && r.passed_qty !== undefined ? Number(r.passed_qty) : null,
-                r.failed_qty !== null && r.failed_qty !== undefined ? Number(r.failed_qty) : null,
-                r.summary || null,
-                enriched.booking_id || null,
-                enriched.booking_code || null,
-                createdAt,
-                updatedAt,
-              ]);
-            }
-          }
-          await flushIndexRowsBulk(bulkRows);
-          totalInserted += bulkRows.length;
-        }
       } catch (tblErr: any) {
         console.warn(`[TraceabilityIndex] SQL backfill warning (${table}):`, tblErr?.message);
       }

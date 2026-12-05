@@ -673,6 +673,8 @@ export const InspectionFormSQC_TP: React.FC<InspectionFormProps> = ({ initialDat
                 bookingId={formData.booking_id}
                 bookingCode={formData.booking_code}
                 sqcType="SQC_TP"
+                currentPoNumber={formData.po_number}
+                currentSupplierName={formData.supplier}
                 onSelectBooking={handleSelectBooking}
                 onClearBooking={handleClearBooking}
             />

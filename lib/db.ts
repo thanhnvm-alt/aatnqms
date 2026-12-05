@@ -29,6 +29,9 @@ export async function getPool() {
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 10000,
     });
+    pool.on('error', (err: any) => {
+      console.warn('⚠️ PostgreSQL pool idle client error (auto-recovering):', err?.message || err);
+    });
     return pool;
   } catch (err) {
     console.error("Failed to initialize DB pool:", err);

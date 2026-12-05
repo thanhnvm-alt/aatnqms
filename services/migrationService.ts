@@ -10,10 +10,107 @@ export async function runMigrations() {
   try {
     // 1. Database environment setup (Assume schema/extensions exist externally)
     const migrationLogs: string[] = [];
-    
-    // Cache for existing columns to avoid redundant queries
+
+    // Cache for existing tables, columns, indexes, views, functions, and one-time migration flags
     const existingColumnsCache: Record<string, string[]> = {};
-    
+    const existingTables = new Set<string>();
+    const existingIndexes = new Set<string>();
+    const existingViews = new Map<string, string>();
+    const existingProcs = new Set<string>();
+    const appliedMigrations = new Set<string>();
+
+    try {
+      const [colsRes, idxRes, relRes, procRes] = await Promise.all([
+        query(`SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = $1`, [schema]),
+        query(`SELECT indexname FROM pg_indexes WHERE schemaname = $1`, [schema]),
+        query(
+          `SELECT c.relname, c.relkind
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE n.nspname = $1`,
+          [schema]
+        ),
+        query(
+          `SELECT p.proname
+           FROM pg_proc p
+           JOIN pg_namespace n ON n.oid = p.pronamespace
+           WHERE n.nspname = $1`,
+          [schema]
+        ),
+      ]);
+
+      for (const row of colsRes.rows) {
+        const tbl = String(row.table_name || '');
+        const col = String(row.column_name || '');
+        if (!tbl) continue;
+        existingTables.add(tbl);
+        if (!existingColumnsCache[tbl]) existingColumnsCache[tbl] = [];
+        if (col) existingColumnsCache[tbl].push(col);
+      }
+      for (const row of idxRes.rows) {
+        if (row.indexname) existingIndexes.add(String(row.indexname));
+      }
+      for (const row of relRes.rows) {
+        if (row.relname) {
+          existingViews.set(String(row.relname), String(row.relkind || ''));
+          if (row.relkind === 'r' || row.relkind === 'p') {
+            existingTables.add(String(row.relname));
+          }
+        }
+      }
+      for (const row of procRes.rows) {
+        if (row.proname) existingProcs.add(String(row.proname));
+      }
+    } catch (preloadErr: any) {
+      console.warn('⚠️ Preload schema metadata warning:', preloadErr?.message);
+    }
+
+    const ensureTable = async (tableName: string, createSql: string) => {
+      if (existingTables.has(tableName)) return false;
+      await query(createSql);
+      existingTables.add(tableName);
+      delete existingColumnsCache[tableName];
+      return true;
+    };
+
+    const ensureIndex = async (indexName: string, createSql: string) => {
+      if (existingIndexes.has(indexName)) return false;
+      await query(createSql);
+      existingIndexes.add(indexName);
+      return true;
+    };
+
+    // Ensure migration tracking table for one-time heavy data sweeps
+    try {
+      await ensureTable('qms_migration_meta', `
+        CREATE TABLE IF NOT EXISTS "${schema}"."qms_migration_meta" (
+          "key" TEXT PRIMARY KEY,
+          "applied_at" BIGINT NOT NULL DEFAULT (EXTRACT(EPOCH FROM NOW())::BIGINT),
+          "details" JSONB
+        );
+      `);
+      const metaRes = await query(`SELECT "key" FROM "${schema}"."qms_migration_meta"`);
+      for (const row of metaRes.rows) {
+        if (row?.key) appliedMigrations.add(String(row.key));
+      }
+    } catch (metaErr: any) {
+      console.warn('⚠️ Could not read qms_migration_meta:', metaErr?.message);
+    }
+
+    const markMigrationApplied = async (key: string, details: Record<string, any> = {}) => {
+      appliedMigrations.add(key);
+      try {
+        await query(
+          `INSERT INTO "${schema}"."qms_migration_meta" ("key", "details")
+           VALUES ($1, $2::jsonb)
+           ON CONFLICT ("key") DO NOTHING`,
+          [key, JSON.stringify(details)]
+        );
+      } catch (err: any) {
+        console.warn(`⚠️ Could not record migration ${key}:`, err?.message);
+      }
+    };
+
     const getExistingColumns = async (tableName: string) => {
         if (existingColumnsCache[tableName]) return existingColumnsCache[tableName];
         try {
@@ -54,7 +151,7 @@ export async function runMigrations() {
 
     // 2. Audit Logs
     try {
-      await query(`
+      await ensureTable('audit_logs', `
         CREATE TABLE IF NOT EXISTS "${schema}"."audit_logs" (
             "id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
             "user_id" TEXT NOT NULL,
@@ -76,7 +173,7 @@ export async function runMigrations() {
 
     // 3. Status History
     try {
-      await query(`
+      await ensureTable('status_history', `
         CREATE TABLE IF NOT EXISTS "${schema}"."status_history" (
             "id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
             "entity_type" TEXT NOT NULL,
@@ -96,7 +193,7 @@ export async function runMigrations() {
 
     // 4. NCRs
     try {
-      await query(`
+      await ensureTable('ncrs', `
         CREATE TABLE IF NOT EXISTS "${schema}"."ncrs" (
             "id" TEXT PRIMARY KEY,
             "inspection_id" TEXT,
@@ -133,7 +230,7 @@ export async function runMigrations() {
 
     // 5. Notifications
     try {
-      await query(`
+      await ensureTable('notifications', `
         CREATE TABLE IF NOT EXISTS "${schema}"."notifications" (
             "id" TEXT PRIMARY KEY,
             "user_id" TEXT NOT NULL,
@@ -155,7 +252,7 @@ export async function runMigrations() {
 
     // 6. Users
     try {
-      await query(`
+      await ensureTable('users', `
         CREATE TABLE IF NOT EXISTS "${schema}"."users" (
             "id" TEXT PRIMARY KEY,
             "username" TEXT UNIQUE NOT NULL,
@@ -201,10 +298,10 @@ export async function runMigrations() {
     await addColumn('users', 'user_permissions', 'TEXT');
     await addColumn('users', 'require_password_change', 'BOOLEAN DEFAULT FALSE');
 
-    // Seed default users if table is empty
+    // Seed default users if table is empty (checked via O(1) EXISTS)
     try {
-      const usersCheck = await query(`SELECT COUNT(*) FROM "${schema}"."users"`);
-      if (parseInt(usersCheck.rows[0].count || '0') === 0) {
+      const usersCheck = await query(`SELECT EXISTS (SELECT 1 FROM "${schema}"."users" LIMIT 1) AS has_rows`);
+      if (!usersCheck.rows[0]?.has_rows) {
         const defaultUsers = [
           {
             id: '1',
@@ -272,7 +369,7 @@ export async function runMigrations() {
     const inspectionTables = ['forms_pqc', 'forms_iqc', 'forms_sqc_vt', 'forms_sqc_btp', 'forms_sqc_tp', 'forms_sqc_mat', 'forms_fsr', 'forms_step', 'forms_fqc', 'forms_spr', 'forms_site'];
     for (const table of inspectionTables) {
         try {
-          await query(`
+          await ensureTable(table, `
               CREATE TABLE IF NOT EXISTS "${schema}"."${table}" (
                   "id" TEXT PRIMARY KEY,
                   "type" TEXT,
@@ -379,7 +476,7 @@ export async function runMigrations() {
 
     // 7.5 Centralized inspections table
     try {
-      await query(`
+      await ensureTable('inspections', `
         CREATE TABLE IF NOT EXISTS "${schema}"."inspections" (
             "id" TEXT PRIMARY KEY,
             "type" TEXT,
@@ -421,34 +518,37 @@ export async function runMigrations() {
 
     // Create highly optimized indices for inspections table to speed up dashboard reporting & fast M05 export
     try {
-      await query(`CREATE INDEX IF NOT EXISTS "idx_inspections_status" ON "${schema}"."inspections" ("status");`);
-      await query(`CREATE INDEX IF NOT EXISTS "idx_inspections_type" ON "${schema}"."inspections" ("type");`);
-      await query(`CREATE INDEX IF NOT EXISTS "idx_inspections_workshop" ON "${schema}"."inspections" ("workshop");`);
-      await query(`CREATE INDEX IF NOT EXISTS "idx_inspections_ma_ct" ON "${schema}"."inspections" ("ma_ct");`);
-      await query(`CREATE INDEX IF NOT EXISTS "idx_inspections_created_at" ON "${schema}"."inspections" ("created_at");`);
-      await query(`CREATE INDEX IF NOT EXISTS "idx_inspections_created_by" ON "${schema}"."inspections" ("created_by");`);
-      await query(`CREATE INDEX IF NOT EXISTS "idx_inspections_priority" ON "${schema}"."inspections" ("priority");`);
-      await query(`
+      await ensureIndex('idx_inspections_status', `CREATE INDEX IF NOT EXISTS "idx_inspections_status" ON "${schema}"."inspections" ("status");`);
+      await ensureIndex('idx_inspections_type', `CREATE INDEX IF NOT EXISTS "idx_inspections_type" ON "${schema}"."inspections" ("type");`);
+      await ensureIndex('idx_inspections_workshop', `CREATE INDEX IF NOT EXISTS "idx_inspections_workshop" ON "${schema}"."inspections" ("workshop");`);
+      await ensureIndex('idx_inspections_ma_ct', `CREATE INDEX IF NOT EXISTS "idx_inspections_ma_ct" ON "${schema}"."inspections" ("ma_ct");`);
+      await ensureIndex('idx_inspections_created_at', `CREATE INDEX IF NOT EXISTS "idx_inspections_created_at" ON "${schema}"."inspections" ("created_at");`);
+      await ensureIndex('idx_inspections_created_by', `CREATE INDEX IF NOT EXISTS "idx_inspections_created_by" ON "${schema}"."inspections" ("created_by");`);
+      await ensureIndex('idx_inspections_priority', `CREATE INDEX IF NOT EXISTS "idx_inspections_priority" ON "${schema}"."inspections" ("priority");`);
+      await ensureIndex('idx_inspections_effective_ts', `
         CREATE INDEX IF NOT EXISTS "idx_inspections_effective_ts"
         ON "${schema}"."inspections" ((COALESCE(NULLIF("date", 0), "created_at")) DESC NULLS LAST, "created_at" DESC NULLS LAST)
         WHERE COALESCE(UPPER("status"), '') <> 'DELETED';
       `);
-      await query(`
-        CREATE OR REPLACE FUNCTION "${schema}".try_parse_jsonb(txt TEXT)
-        RETURNS JSONB
-        LANGUAGE plpgsql
-        IMMUTABLE
-        AS $$
-        BEGIN
-          IF txt IS NULL OR BTRIM(txt) = '' THEN
+      if (!existingProcs.has('try_parse_jsonb')) {
+        await query(`
+          CREATE OR REPLACE FUNCTION "${schema}".try_parse_jsonb(txt TEXT)
+          RETURNS JSONB
+          LANGUAGE plpgsql
+          IMMUTABLE
+          AS $$
+          BEGIN
+            IF txt IS NULL OR BTRIM(txt) = '' THEN
+              RETURN NULL;
+            END IF;
+            RETURN txt::jsonb;
+          EXCEPTION WHEN OTHERS THEN
             RETURN NULL;
-          END IF;
-          RETURN txt::jsonb;
-        EXCEPTION WHEN OTHERS THEN
-          RETURN NULL;
-        END;
-        $$;
-      `);
+          END;
+          $$;
+        `);
+        existingProcs.add('try_parse_jsonb');
+      }
       migrationLogs.push(`✅ Created performance indices & export helpers for table inspections in ${schema}`);
     } catch (e: any) {
       console.warn(`⚠️ Could not create index on inspections:`, e.message);
@@ -457,7 +557,7 @@ export async function runMigrations() {
 
     // 8. Defect Library
     try {
-      await query(`
+      await ensureTable('defect_library', `
         CREATE TABLE IF NOT EXISTS "${schema}"."defect_library" (
             "id" TEXT PRIMARY KEY,
             "defect_code" TEXT UNIQUE,
@@ -481,7 +581,7 @@ export async function runMigrations() {
 
     // 9. Floor Plans & Pins
     try {
-      await query(`
+      await ensureTable('floor_plans', `
         CREATE TABLE IF NOT EXISTS "${schema}"."floor_plans" (
             "id" TEXT PRIMARY KEY,
             "project_id" TEXT NOT NULL,
@@ -494,7 +594,7 @@ export async function runMigrations() {
         );
       `);
       migrationLogs.push(`✅ Ensured table floor_plans exists in ${schema}`);
-      await query(`
+      await ensureTable('layout_pins', `
         CREATE TABLE IF NOT EXISTS "${schema}"."layout_pins" (
             "id" TEXT PRIMARY KEY,
             "floor_plan_id" TEXT NOT NULL,
@@ -518,7 +618,7 @@ export async function runMigrations() {
 
     // 10. Workshops & Templates
     try {
-      await query(`
+      await ensureTable('workshops', `
         CREATE TABLE IF NOT EXISTS "${schema}"."workshops" (
             "id" TEXT PRIMARY KEY,
             "name" TEXT NOT NULL,
@@ -528,7 +628,7 @@ export async function runMigrations() {
         );
       `);
       migrationLogs.push(`✅ Ensured table workshops exists in ${schema}`);
-      await query(`
+      await ensureTable('templates', `
         CREATE TABLE IF NOT EXISTS "${schema}"."templates" (
             "id" TEXT PRIMARY KEY,
             "items_json" TEXT,
@@ -543,7 +643,7 @@ export async function runMigrations() {
 
     // 11. Roles (QMS App Specific Roles Table to avoid colliding with platform roles)
     try {
-      await query(`
+      await ensureTable('qms_roles', `
         CREATE TABLE IF NOT EXISTS "${schema}"."qms_roles" (
             "id" TEXT PRIMARY KEY,
             "name" TEXT UNIQUE NOT NULL,
@@ -561,7 +661,7 @@ export async function runMigrations() {
 
     // 12. Procedures (ISO)
     try {
-      await query(`
+      await ensureTable('procedures', `
         CREATE TABLE IF NOT EXISTS "${schema}"."procedures" (
             "id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
             "title" TEXT NOT NULL,
@@ -579,7 +679,7 @@ export async function runMigrations() {
 
     // 13. Other Core Tables
     try {
-      await query(`
+      await ensureTable('suppliers', `
         CREATE TABLE IF NOT EXISTS "${schema}"."suppliers" (
             "id" TEXT PRIMARY KEY,
             "code" TEXT UNIQUE,
@@ -604,7 +704,7 @@ export async function runMigrations() {
     await addColumn('suppliers', 'version', 'INTEGER DEFAULT 1');
 
     try {
-      await query(`
+      await ensureTable('projects', `
         CREATE TABLE IF NOT EXISTS "${schema}"."projects" (
             "id" TEXT PRIMARY KEY,
             "code" TEXT UNIQUE,
@@ -640,7 +740,7 @@ export async function runMigrations() {
 
     // 13.5 Project Documents
     try {
-      await query(`
+      await ensureTable('project_documents', `
         CREATE TABLE IF NOT EXISTS "${schema}"."project_documents" (
             "id" TEXT PRIMARY KEY,
             "project_id" TEXT,
@@ -666,7 +766,7 @@ export async function runMigrations() {
 
     // 14. IPO Drawing List & Details
     try {
-      await query(`
+      await ensureTable('ipo_details', `
         CREATE TABLE IF NOT EXISTS "${schema}"."ipo_details" (
             "id" TEXT PRIMARY KEY,
             "id_factory_order" TEXT UNIQUE NOT NULL,
@@ -681,7 +781,7 @@ export async function runMigrations() {
       migrationLogs.push(`✅ Ensured table ipo_details exists in ${schema}`);
       await addColumn('ipo_details', 'implementation_date', 'BIGINT');
       
-      await query(`
+      await ensureTable('ipo_drawing_list', `
         CREATE TABLE IF NOT EXISTS "${schema}"."ipo_drawing_list" (
             "id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
             "id_factory_order" TEXT NOT NULL,
@@ -697,7 +797,7 @@ export async function runMigrations() {
       `);
       migrationLogs.push(`✅ Ensured table ipo_drawing_list exists in ${schema}`);
 
-      await query(`
+      await ensureTable('ipo_material_history', `
         CREATE TABLE IF NOT EXISTS "${schema}"."ipo_material_history" (
             "id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
             "id_factory_order" TEXT NOT NULL,
@@ -714,7 +814,7 @@ export async function runMigrations() {
       migrationLogs.push(`✅ Ensured table ipo_material_history exists in ${schema}`);
       await addColumn('ipo_material_history', 'file_url', 'TEXT');
 
-      await query(`
+      await ensureTable('ipo_sample_history', `
         CREATE TABLE IF NOT EXISTS "${schema}"."ipo_sample_history" (
             "id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
             "id_factory_order" TEXT NOT NULL,
@@ -736,33 +836,23 @@ export async function runMigrations() {
 
     // Tối ưu hóa Database: Giải pháp 2 (Sử dụng View cho projects)
     try {
-      // Drop materialized view if it exists as a materialized view, and replace with regular view for real-time data
-      // We check pg_class to see if it is currently a materialized view ('m') before dropping it.
-      try {
-        const relCheck = await query(`
-          SELECT c.relkind 
-          FROM pg_class c 
-          JOIN pg_namespace n ON n.oid = c.relnamespace 
-          WHERE c.relname = 'ipo_projects_mv' AND n.nspname = $1
-        `, [schema]);
-        
-        if (relCheck.rows.length > 0 && relCheck.rows[0].relkind === 'm') {
-          await query(`DROP MATERIALIZED VIEW "${schema}"."ipo_projects_mv"`);
-          console.log(`✅ Safely dropped existing Materialized View ipo_projects_mv in ${schema}`);
-        }
-      } catch (dropErr: any) {
-        console.warn(`⚠️ Could not drop ipo_projects_mv Materialized View:`, dropErr.message);
+      const currentKind = existingViews.get('ipo_projects_mv');
+      if (currentKind === 'm') {
+        await query(`DROP MATERIALIZED VIEW "${schema}"."ipo_projects_mv"`);
+        console.log(`✅ Safely dropped existing Materialized View ipo_projects_mv in ${schema}`);
       }
-      
-      await query(`
-        CREATE OR REPLACE VIEW "${schema}"."ipo_projects_mv" AS
-        SELECT 
-            "Ma_Tender" as ma_ct,
-            MAX("Project_name") as name
-        FROM "${schema}"."ipo"
-        WHERE "Ma_Tender" IS NOT NULL AND "Ma_Tender" != ''
-        GROUP BY "Ma_Tender";
-      `);
+      if (currentKind !== 'v') {
+        await query(`
+          CREATE OR REPLACE VIEW "${schema}"."ipo_projects_mv" AS
+          SELECT 
+              "Ma_Tender" as ma_ct,
+              MAX("Project_name") as name
+          FROM "${schema}"."ipo"
+          WHERE "Ma_Tender" IS NOT NULL AND "Ma_Tender" != ''
+          GROUP BY "Ma_Tender";
+        `);
+        existingViews.set('ipo_projects_mv', 'v');
+      }
       migrationLogs.push(`✅ Ensured View ipo_projects_mv exists in ${schema}`);
     } catch (mvErr: any) {
       console.warn(`⚠️ Could not create ipo_projects_mv View:`, mvErr.message);
@@ -771,7 +861,7 @@ export async function runMigrations() {
 
     // --- DEPARTMENTS TABLE ---
     try {
-      await query(`
+      await ensureTable('departments', `
         CREATE TABLE IF NOT EXISTS "${schema}"."departments" (
             "id" TEXT PRIMARY KEY,
             "name" TEXT UNIQUE NOT NULL,
@@ -782,8 +872,8 @@ export async function runMigrations() {
       `);
       migrationLogs.push(`✅ Ensured table departments exists in ${schema}`);
 
-      const deptsCount = await query(`SELECT COUNT(*) FROM "${schema}"."departments"`);
-      if (parseInt(deptsCount.rows[0].count || '0') === 0) {
+      const deptsCheck = await query(`SELECT EXISTS (SELECT 1 FROM "${schema}"."departments" LIMIT 1) AS has_rows`);
+      if (!deptsCheck.rows[0]?.has_rows) {
         const defaultDepts = [
           { id: 'dept_qaqc', name: 'Phòng QAQC', divisions: JSON.stringify(['QA', 'QC']) },
           { id: 'dept_sx', name: 'Phòng Sản xuất', divisions: JSON.stringify(['Xưởng Mộc', 'Xưởng Sơn', 'Xưởng Lắp Ráp']) },
@@ -807,7 +897,7 @@ export async function runMigrations() {
 
     // --- DIVISIONS TABLE ---
     try {
-      await query(`
+      await ensureTable('divisions', `
         CREATE TABLE IF NOT EXISTS "${schema}"."divisions" (
             "id" TEXT PRIMARY KEY,
             "name" TEXT NOT NULL,
@@ -824,7 +914,7 @@ export async function runMigrations() {
 
     // --- TEAMS TABLE ---
     try {
-      await query(`
+      await ensureTable('teams', `
         CREATE TABLE IF NOT EXISTS "${schema}"."teams" (
             "id" TEXT PRIMARY KEY,
             "name" TEXT NOT NULL,
@@ -841,7 +931,7 @@ export async function runMigrations() {
     }
 
     try {
-      await query(`
+      await ensureTable('tool_catalogs', `
         CREATE TABLE IF NOT EXISTS "${schema}"."tool_catalogs" (
             "id" TEXT PRIMARY KEY,
             "code" TEXT UNIQUE NOT NULL,
@@ -855,7 +945,7 @@ export async function runMigrations() {
             "created_by" TEXT
         );
       `);
-      await query(`
+      await ensureTable('tool_assets', `
         CREATE TABLE IF NOT EXISTS "${schema}"."tool_assets" (
             "id" TEXT PRIMARY KEY,
             "catalog_id" TEXT NOT NULL,
@@ -869,7 +959,7 @@ export async function runMigrations() {
             "created_by" TEXT
         );
       `);
-      await query(`
+      await ensureTable('tool_transfers', `
         CREATE TABLE IF NOT EXISTS "${schema}"."tool_transfers" (
             "id" TEXT PRIMARY KEY,
             "tool_asset_ids" JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -885,7 +975,7 @@ export async function runMigrations() {
             "notes" TEXT
         );
       `);
-      await query(`
+      await ensureTable('tool_calibrations', `
         CREATE TABLE IF NOT EXISTS "${schema}"."tool_calibrations" (
             "id" TEXT PRIMARY KEY,
             "tool_asset_id" TEXT NOT NULL,
@@ -933,8 +1023,8 @@ export async function runMigrations() {
         }
       } catch (e) {}
 
-      const toolsCount = await query(`SELECT COUNT(*) FROM "${schema}"."tool_catalogs"`);
-      if (parseInt(toolsCount.rows[0].count || '0') === 0) {
+      const toolsCheck = await query(`SELECT EXISTS (SELECT 1 FROM "${schema}"."tool_catalogs" LIMIT 1) AS has_rows`);
+      if (!toolsCheck.rows[0]?.has_rows) {
         const defaultTools = [
           { id: 'CAT_001', code: 'TC-35M', name: 'Thước cuộn 3.5m', type: 'Đo lường', specifications: 'Thước cuộn loại 3.5m' },
           { id: 'CAT_002', code: 'TC-50M', name: 'Thước cuộn 5.0m', type: 'Đo lường', specifications: 'Thước cuộn loại 5.0m' },
@@ -957,7 +1047,7 @@ export async function runMigrations() {
 
     // --- SUBCONTRACTOR QC BOOKING & INSPECTION TABLES ---
     try {
-      await query(`
+      await ensureTable('subcontractor_bookings', `
         CREATE TABLE IF NOT EXISTS "${schema}"."subcontractor_bookings" (
             "id" TEXT PRIMARY KEY,
             "booking_code" TEXT UNIQUE NOT NULL,
@@ -987,7 +1077,7 @@ export async function runMigrations() {
       await addColumn('subcontractor_bookings', 'documents_json', "TEXT DEFAULT '{}'");
       await addColumn('subcontractor_bookings', 'sqc_type', "TEXT DEFAULT 'SQC_BTP'");
       await addColumn('subcontractor_bookings', 'data', "JSONB DEFAULT '{}'::jsonb");
-      await query(`
+      await ensureTable('subcontractor_inspections', `
         CREATE TABLE IF NOT EXISTS "${schema}"."subcontractor_inspections" (
             "id" TEXT PRIMARY KEY,
             "booking_id" TEXT NOT NULL,
@@ -1005,7 +1095,7 @@ export async function runMigrations() {
             "updated_at" BIGINT DEFAULT (EXTRACT(EPOCH FROM NOW())::BIGINT)
         );
       `);
-      await query(`
+      await ensureTable('subcontractor_reinspection_costs', `
         CREATE TABLE IF NOT EXISTS "${schema}"."subcontractor_reinspection_costs" (
             "id" TEXT PRIMARY KEY,
             "ncr_id" TEXT,
@@ -1074,17 +1164,15 @@ export async function runMigrations() {
 
     // --- PHASE 3: DEDICATED TRACEABILITY INDEX TABLE (Mã NM / PO / PR) ---
     try {
-      const traceColsRes = await query(
-        `SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'inspection_traceability_index'`,
-        [schema]
-      );
-      const existingTraceCols = new Set(traceColsRes.rows.map((r: any) => String(r.column_name)));
+      const existingTraceCols = new Set(existingTables.has('inspection_traceability_index') ? await getExistingColumns('inspection_traceability_index') : []);
       if (existingTraceCols.size > 0 && (!existingTraceCols.has('code_type') || !existingTraceCols.has('code_norm'))) {
         await query(`DROP TABLE IF EXISTS "${schema}"."inspection_traceability_index";`);
+        existingTables.delete('inspection_traceability_index');
+        delete existingColumnsCache['inspection_traceability_index'];
         migrationLogs.push(`♻️ Replaced legacy inspection_traceability_index schema in ${schema}`);
       }
 
-      await query(`
+      await ensureTable('inspection_traceability_index', `
         CREATE TABLE IF NOT EXISTS "${schema}"."inspection_traceability_index" (
           "id" TEXT PRIMARY KEY,
           "inspection_id" TEXT NOT NULL,
@@ -1126,9 +1214,9 @@ export async function runMigrations() {
       await addColumn('inspection_traceability_index', 'pr_number', 'TEXT');
       await addColumn('inspection_traceability_index', 'inspector_name', 'TEXT');
       await addColumn('inspection_traceability_index', 'summary', 'TEXT');
-      await query(`CREATE INDEX IF NOT EXISTS "idx_trace_idx_code_norm" ON "${schema}"."inspection_traceability_index" ("code_norm", "deleted_at");`);
-      await query(`CREATE INDEX IF NOT EXISTS "idx_trace_idx_insp_id" ON "${schema}"."inspection_traceability_index" ("inspection_id", "deleted_at");`);
-      await query(`CREATE INDEX IF NOT EXISTS "idx_trace_idx_type_norm" ON "${schema}"."inspection_traceability_index" ("code_type", "code_norm");`);
+      await ensureIndex('idx_trace_idx_code_norm', `CREATE INDEX IF NOT EXISTS "idx_trace_idx_code_norm" ON "${schema}"."inspection_traceability_index" ("code_norm", "deleted_at");`);
+      await ensureIndex('idx_trace_idx_insp_id', `CREATE INDEX IF NOT EXISTS "idx_trace_idx_insp_id" ON "${schema}"."inspection_traceability_index" ("inspection_id", "deleted_at");`);
+      await ensureIndex('idx_trace_idx_type_norm', `CREATE INDEX IF NOT EXISTS "idx_trace_idx_type_norm" ON "${schema}"."inspection_traceability_index" ("code_type", "code_norm");`);
 
       migrationLogs.push(`✅ Ensured inspection_traceability_index & B-Tree indexes exist in ${schema}`);
     } catch (traceErr: any) {
@@ -1138,7 +1226,7 @@ export async function runMigrations() {
 
     // --- PASSWORD RESETS (M00 OTP) ---
     try {
-      await query(`
+      await ensureTable('password_resets', `
         CREATE TABLE IF NOT EXISTS "${schema}"."password_resets" (
           "id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
           "email" TEXT NOT NULL,
@@ -1148,7 +1236,7 @@ export async function runMigrations() {
           "used_at" BIGINT
         );
       `);
-      await query(`CREATE INDEX IF NOT EXISTS "idx_password_resets_email_code" ON "${schema}"."password_resets" ("email", "code", "used_at");`);
+      await ensureIndex('idx_password_resets_email_code', `CREATE INDEX IF NOT EXISTS "idx_password_resets_email_code" ON "${schema}"."password_resets" ("email", "code", "used_at");`);
       migrationLogs.push(`✅ Ensured password_resets table exists in ${schema}`);
     } catch (pwErr: any) {
       console.warn(`⚠️ Could not setup password_resets:`, pwErr?.message);
@@ -1157,7 +1245,7 @@ export async function runMigrations() {
 
     // --- STORAGE DRIVE MAP (Legacy temporary /api/storage/files/* -> Google Drive fileId) ---
     try {
-      await query(`
+      await ensureTable('storage_drive_map', `
         CREATE TABLE IF NOT EXISTS "${schema}"."storage_drive_map" (
           "storage_key" TEXT PRIMARY KEY,
           "drive_file_id" TEXT NOT NULL,
@@ -1172,62 +1260,66 @@ export async function runMigrations() {
       migrationLogs.push(`⚠️ storage_drive_map setup warning: ${sdErr?.message}`);
     }
 
-    // --- NORMALIZE LEGACY SUBMITTED -> PENDING (M05) ---
-    try {
-      const ALL_M05_FORM_TABLES = [
-        ...FORM_TABLES,
-        'forms_pqc',
-      ];
-      let convertedTotal = 0;
+    // --- NORMALIZE LEGACY SUBMITTED -> PENDING (M05, one-time) ---
+    if (!appliedMigrations.has('normalize_submitted_to_pending_v1')) {
+      try {
+        const ALL_M05_FORM_TABLES = [
+          ...FORM_TABLES,
+          'forms_pqc',
+        ];
+        let convertedTotal = 0;
 
-      const idxConvert = await query(
-        `UPDATE "${schema}"."inspections"
-         SET status = 'PENDING',
-             updated_at = (EXTRACT(EPOCH FROM NOW())::BIGINT)
-         WHERE UPPER(BTRIM(COALESCE(status, ''))) = 'SUBMITTED'`
-      );
-      convertedTotal += idxConvert.rowCount || 0;
+        const idxConvert = await query(
+          `UPDATE "${schema}"."inspections"
+           SET status = 'PENDING',
+               updated_at = (EXTRACT(EPOCH FROM NOW())::BIGINT)
+           WHERE UPPER(BTRIM(COALESCE(status, ''))) = 'SUBMITTED'`
+        );
+        convertedTotal += idxConvert.rowCount || 0;
 
-      for (const tbl of ALL_M05_FORM_TABLES) {
-        try {
-          await query(
-            `UPDATE "${schema}"."${tbl}"
-             SET status = 'PENDING',
-                 data = CASE
-                   WHEN "${schema}".try_parse_jsonb("data") IS NOT NULL
-                        AND UPPER(BTRIM(COALESCE("${schema}".try_parse_jsonb("data")->>'status', ''))) = 'SUBMITTED'
-                     THEN ("${schema}".try_parse_jsonb("data") || '{"status":"PENDING"}'::jsonb)::text
-                   ELSE "data"
-                 END
-             WHERE UPPER(BTRIM(COALESCE(status, ''))) = 'SUBMITTED'
-                OR (
-                  "${schema}".try_parse_jsonb("data") IS NOT NULL
-                  AND UPPER(BTRIM(COALESCE("${schema}".try_parse_jsonb("data")->>'status', ''))) = 'SUBMITTED'
-                )`
-          );
-        } catch (tblErr: any) {
-          console.warn(`⚠️ SUBMITTED->PENDING skip on ${tbl}:`, tblErr?.message);
+        for (const tbl of ALL_M05_FORM_TABLES) {
+          try {
+            await query(
+              `UPDATE "${schema}"."${tbl}"
+               SET status = 'PENDING',
+                   data = CASE
+                     WHEN "${schema}".try_parse_jsonb("data") IS NOT NULL
+                          AND UPPER(BTRIM(COALESCE("${schema}".try_parse_jsonb("data")->>'status', ''))) = 'SUBMITTED'
+                       THEN ("${schema}".try_parse_jsonb("data") || '{"status":"PENDING"}'::jsonb)::text
+                     ELSE "data"
+                   END
+               WHERE UPPER(BTRIM(COALESCE(status, ''))) = 'SUBMITTED'
+                  OR (
+                    "${schema}".try_parse_jsonb("data") IS NOT NULL
+                    AND UPPER(BTRIM(COALESCE("${schema}".try_parse_jsonb("data")->>'status', ''))) = 'SUBMITTED'
+                  )`
+            );
+          } catch (tblErr: any) {
+            console.warn(`⚠️ SUBMITTED->PENDING skip on ${tbl}:`, tblErr?.message);
+          }
         }
-      }
 
-      await query(
-        `UPDATE "${schema}"."inspection_traceability_index"
-         SET status = 'PENDING',
-             updated_at = (EXTRACT(EPOCH FROM NOW())::BIGINT)
-         WHERE UPPER(BTRIM(COALESCE(status, ''))) = 'SUBMITTED'`
-      ).catch(() => {});
+        await query(
+          `UPDATE "${schema}"."inspection_traceability_index"
+           SET status = 'PENDING',
+               updated_at = (EXTRACT(EPOCH FROM NOW())::BIGINT)
+           WHERE UPPER(BTRIM(COALESCE(status, ''))) = 'SUBMITTED'`
+        ).catch(() => {});
 
-      if (convertedTotal > 0) {
-        migrationLogs.push(`🔄 Converted ${convertedTotal} SUBMITTED inspections to PENDING across ${schema}`);
+        if (convertedTotal > 0) {
+          migrationLogs.push(`🔄 Converted ${convertedTotal} SUBMITTED inspections to PENDING across ${schema}`);
+        }
+        await markMigrationApplied('normalize_submitted_to_pending_v1', { convertedTotal });
+      } catch (normErr: any) {
+        console.warn(`⚠️ Could not normalize SUBMITTED -> PENDING:`, normErr?.message);
+        migrationLogs.push(`⚠️ SUBMITTED -> PENDING warning: ${normErr?.message}`);
       }
-    } catch (normErr: any) {
-      console.warn(`⚠️ Could not normalize SUBMITTED -> PENDING:`, normErr?.message);
-      migrationLogs.push(`⚠️ SUBMITTED -> PENDING warning: ${normErr?.message}`);
     }
 
-    // --- NORMALIZE L1-ONLY APPROVED -> VERIFIED (2-TIER FORMS, M05) ---
-    try {
-      const TWO_TIER_M05_FORM_TABLES = [
+    // --- NORMALIZE L1-ONLY APPROVED -> VERIFIED (2-TIER FORMS, M05, one-time) ---
+    if (!appliedMigrations.has('normalize_l1_approved_to_verified_v1')) {
+      try {
+        const TWO_TIER_M05_FORM_TABLES = [
         'forms_pqc',
         'forms_fqc',
         'forms_fsr',
@@ -1312,24 +1404,27 @@ export async function runMigrations() {
           migrationLogs.push(`🔄 Normalized ${uniqueIds.length} L1-only APPROVED two-tier inspections to VERIFIED in ${schema}`);
         }
         await client.query('COMMIT');
+        await markMigrationApplied('normalize_l1_approved_to_verified_v1');
       } catch (txErr) {
         await client.query('ROLLBACK').catch(() => {});
         throw txErr;
       } finally {
         client.release();
       }
-    } catch (l1NormErr: any) {
-      console.warn(`⚠️ Could not normalize L1-only APPROVED -> VERIFIED:`, l1NormErr?.message);
-      migrationLogs.push(`⚠️ L1-only APPROVED -> VERIFIED warning: ${l1NormErr?.message}`);
+      } catch (l1NormErr: any) {
+        console.warn(`⚠️ Could not normalize L1-only APPROVED -> VERIFIED:`, l1NormErr?.message);
+        migrationLogs.push(`⚠️ L1-only APPROVED -> VERIFIED warning: ${l1NormErr?.message}`);
+      }
     }
 
-    // M04: Idempotent deduplication of active suppliers + Partial Unique Index
-    try {
-      const pool = await getPool();
-      const client = await pool.connect();
+    // M04: Idempotent deduplication of active suppliers + Partial Unique Index (runs once until uq_suppliers_norm_name_active is established)
+    if (!appliedMigrations.has('dedup_suppliers_uq_v1') || !existingIndexes.has('uq_suppliers_norm_name_active')) {
       try {
-        await client.query('BEGIN');
-        await client.query(`LOCK TABLE "${schema}"."suppliers" IN SHARE ROW EXCLUSIVE MODE`);
+        const pool = await getPool();
+        const client = await pool.connect();
+        try {
+          await client.query('BEGIN');
+          await client.query(`LOCK TABLE "${schema}"."suppliers" IN SHARE ROW EXCLUSIVE MODE`);
 
         const normExpr = `LOWER(TRIM(REGEXP_REPLACE(COALESCE("name", ''), '[[:space:]]+', ' ', 'g')))`;
         const dupGroupsRes = await client.query(`
@@ -1497,6 +1592,8 @@ export async function runMigrations() {
         `);
 
         await client.query('COMMIT');
+        existingIndexes.add('uq_suppliers_norm_name_active');
+        await markMigrationApplied('dedup_suppliers_uq_v1', { mergedGroupCount, softDeletedCount });
         if (mergedGroupCount > 0) {
           migrationLogs.push(`♻️ Merged ${mergedGroupCount} duplicate supplier groups (soft-deleted ${softDeletedCount} redundant rows) in ${schema}`);
         }
@@ -1507,9 +1604,261 @@ export async function runMigrations() {
       } finally {
         client.release();
       }
-    } catch (supDupErr: any) {
-      console.warn(`⚠️ Could not deduplicate suppliers / ensure unique index:`, supDupErr?.message);
-      migrationLogs.push(`⚠️ Supplier deduplication warning: ${supDupErr?.message}`);
+      } catch (supDupErr: any) {
+        console.warn(`⚠️ Could not deduplicate suppliers / ensure unique index:`, supDupErr?.message);
+        migrationLogs.push(`⚠️ Supplier deduplication warning: ${supDupErr?.message}`);
+      }
+    }
+
+    // M03/M05 Integrity Guard: PostgreSQL BEFORE UPDATE trigger blocking cross-supplier / cross-booking / rolled-back SQC writes
+    if (!appliedMigrations.has('subcontractor_booking_sqc_guard_trigger_v1')) {
+      try {
+        await query(`
+          CREATE OR REPLACE FUNCTION "${schema}".norm_supplier_core(raw_text TEXT)
+          RETURNS TEXT
+          LANGUAGE plpgsql
+          IMMUTABLE
+          AS $$
+          DECLARE
+            cleaned TEXT;
+            words TEXT[];
+            base_words TEXT[] := '{}';
+            core_words TEXT[] := '{}';
+            w TEXT;
+            stop_words TEXT[] := ARRAY[
+              'cong','ty','cty','tnhh','cp','co','phan','mtv','tm','dv','sx','xd','xnk',
+              'thuong','mai','dich','vu','san','xuat','xay','dung','nhap','khau',
+              'ltd','inc','corp','jsc','company','viet','nam','vn'
+            ];
+            desc_words TEXT[] := ARRAY[
+              'go','noi','that','ttnt','trang','tri','furniture','metal','do'
+            ];
+          BEGIN
+            IF raw_text IS NULL OR BTRIM(raw_text) = '' THEN
+              RETURN '';
+            END IF;
+            cleaned := LOWER(raw_text);
+            cleaned := TRANSLATE(
+              cleaned,
+              'áàảãạăắằẳẵặâấầẩẫậéèẻẽẹêếềểễệíìỉĩịóòỏõọôốồổỗộơớờởỡợúùủũụưứừửữựýỳỷỹỵđ',
+              'aaaaaaaaaaaaaaaaaeeeeeeeeeeeiiiiiooooooooooooooooouuuuuuuuuuuyyyyyd'
+            );
+            cleaned := REPLACE(cleaned, '&', ' va ');
+            cleaned := REGEXP_REPLACE(cleaned, '[^a-z0-9]+', ' ', 'g');
+            cleaned := BTRIM(REGEXP_REPLACE(cleaned, '[[:space:]]+', ' ', 'g'));
+            IF cleaned = '' THEN
+              RETURN '';
+            END IF;
+            words := STRING_TO_ARRAY(cleaned, ' ');
+            FOREACH w IN ARRAY words LOOP
+              IF w <> '' AND NOT (w = ANY(stop_words)) THEN
+                base_words := ARRAY_APPEND(base_words, w);
+              END IF;
+            END LOOP;
+            IF COALESCE(ARRAY_LENGTH(base_words, 1), 0) = 0 THEN
+              base_words := words;
+            END IF;
+            FOREACH w IN ARRAY base_words LOOP
+              IF w <> '' AND NOT (w = ANY(desc_words)) THEN
+                core_words := ARRAY_APPEND(core_words, w);
+              END IF;
+            END LOOP;
+            IF COALESCE(ARRAY_LENGTH(core_words, 1), 0) = 0 THEN
+              core_words := base_words;
+            END IF;
+            RETURN ARRAY_TO_STRING(core_words, ' ');
+          END;
+          $$;
+        `);
+
+        await query(`
+          CREATE OR REPLACE FUNCTION "${schema}".are_booking_sqc_suppliers_compatible(
+            bk_name TEXT,
+            bk_id TEXT,
+            sqc_sup TEXT
+          ) RETURNS BOOLEAN
+          LANGUAGE plpgsql
+          IMMUTABLE
+          AS $$
+          DECLARE
+            raw_bk_id TEXT := LOWER(BTRIM(COALESCE(bk_id, '')));
+            raw_sqc_sup TEXT := LOWER(BTRIM(COALESCE(sqc_sup, '')));
+            core_a TEXT;
+            core_b TEXT;
+          BEGIN
+            IF raw_sqc_sup = '' OR (BTRIM(COALESCE(bk_name, '')) = '' AND raw_bk_id = '') THEN
+              RETURN FALSE;
+            END IF;
+            IF raw_bk_id <> '' AND raw_bk_id = raw_sqc_sup THEN
+              RETURN TRUE;
+            END IF;
+            core_a := "${schema}".norm_supplier_core(bk_name);
+            core_b := "${schema}".norm_supplier_core(sqc_sup);
+            IF core_a = '' OR core_b = '' THEN
+              RETURN FALSE;
+            END IF;
+            IF core_a = core_b THEN
+              RETURN TRUE;
+            END IF;
+            IF LENGTH(REPLACE(core_b, ' ', '')) >= 3 AND POSITION((' ' || core_b || ' ') IN (' ' || core_a || ' ')) > 0 THEN
+              RETURN TRUE;
+            END IF;
+            IF LENGTH(REPLACE(core_a, ' ', '')) >= 3 AND POSITION((' ' || core_a || ' ') IN (' ' || core_b || ' ')) > 0 THEN
+              RETURN TRUE;
+            END IF;
+            RETURN FALSE;
+          END;
+          $$;
+        `);
+
+        await query(`
+          CREATE OR REPLACE FUNCTION "${schema}".guard_subcontractor_booking_sqc_link()
+          RETURNS TRIGGER
+          LANGUAGE plpgsql
+          AS $$
+          DECLARE
+            new_sqc_id TEXT;
+            old_sqc_id TEXT;
+            new_st TEXT := UPPER(COALESCE(NEW.status, ''));
+            old_st TEXT := UPPER(COALESCE(OLD.status, ''));
+            tbl TEXT;
+            sqc_tables TEXT[] := ARRAY['forms_sqc_vt', 'forms_sqc_mat', 'forms_sqc_btp', 'forms_sqc_tp'];
+            r_sup TEXT;
+            r_nm TEXT;
+            r_b_id TEXT;
+            r_b_code TEXT;
+            r_data TEXT;
+            sqc_found BOOLEAN := FALSE;
+            eff_b_id TEXT := '';
+            eff_b_code TEXT := '';
+            eff_sup TEXT := '';
+          BEGIN
+            IF NEW.deleted_at IS NOT NULL OR new_st = 'CANCELLED' THEN
+              RETURN NEW;
+            END IF;
+
+            IF COALESCE(NEW.data->>'manualStatusOverride', 'false') = 'true' THEN
+              RETURN NEW;
+            END IF;
+
+            new_sqc_id := NULLIF(BTRIM(COALESCE(NEW.data->>'lastSqcId', '')), '');
+            old_sqc_id := NULLIF(BTRIM(COALESCE(OLD.data->>'lastSqcId', '')), '');
+
+            IF new_sqc_id IS NULL THEN
+              RETURN NEW;
+            END IF;
+
+            IF new_sqc_id IS NOT DISTINCT FROM old_sqc_id
+               AND NOT (new_st IN ('COMPLETED', 'RETURNED_FOR_SUPPLEMENT') AND new_st IS DISTINCT FROM old_st) THEN
+              RETURN NEW;
+            END IF;
+
+            FOREACH tbl IN ARRAY sqc_tables LOOP
+              BEGIN
+                EXECUTE format(
+                  'SELECT supplier::text, ma_nha_may::text, booking_id::text, booking_code::text, data::text
+                   FROM "${schema}".%I
+                   WHERE id = $1 AND deleted_at IS NULL AND UPPER(COALESCE(status, '''')) <> ''DELETED''
+                   LIMIT 1',
+                  tbl
+                )
+                INTO r_sup, r_nm, r_b_id, r_b_code, r_data
+                USING new_sqc_id;
+
+                IF FOUND THEN
+                  sqc_found := TRUE;
+                  eff_b_id := COALESCE(
+                    NULLIF(BTRIM(COALESCE(r_b_id, '')), ''),
+                    CASE WHEN LEFT(LTRIM(COALESCE(r_data, '')), 1) = '{'
+                      THEN COALESCE(NULLIF(BTRIM(r_data::jsonb->>'booking_id'), ''), NULLIF(BTRIM(r_data::jsonb->>'bookingId'), ''))
+                      ELSE NULL END,
+                    ''
+                  );
+                  eff_b_code := COALESCE(
+                    NULLIF(BTRIM(COALESCE(r_b_code, '')), ''),
+                    CASE WHEN LEFT(LTRIM(COALESCE(r_data, '')), 1) = '{'
+                      THEN COALESCE(NULLIF(BTRIM(r_data::jsonb->>'booking_code'), ''), NULLIF(BTRIM(r_data::jsonb->>'bookingCode'), ''))
+                      ELSE NULL END,
+                    ''
+                  );
+                  eff_sup := COALESCE(
+                    NULLIF(BTRIM(COALESCE(r_sup, '')), ''),
+                    CASE WHEN LEFT(LTRIM(COALESCE(r_data, '')), 1) = '{'
+                      THEN COALESCE(NULLIF(BTRIM(r_data::jsonb->>'supplierName'), ''), NULLIF(BTRIM(r_data::jsonb->>'supplier'), ''))
+                      ELSE NULL END,
+                    NULLIF(BTRIM(COALESCE(r_nm, '')), ''),
+                    ''
+                  );
+                  EXIT;
+                END IF;
+              EXCEPTION WHEN OTHERS THEN
+                -- Ignore missing table or column variance and continue scanning remaining SQC tables
+                NULL;
+              END;
+            END LOOP;
+
+            IF NOT sqc_found THEN
+              BEGIN
+                SELECT ma_nha_may::text, booking_id::text, booking_code::text
+                INTO r_nm, r_b_id, r_b_code
+                FROM "${schema}"."inspections"
+                WHERE id = new_sqc_id
+                  AND deleted_at IS NULL
+                  AND UPPER(COALESCE(type, '')) LIKE 'SQC%'
+                  AND UPPER(COALESCE(status, '')) <> 'DELETED'
+                LIMIT 1;
+                IF FOUND THEN
+                  sqc_found := TRUE;
+                  eff_b_id := BTRIM(COALESCE(r_b_id, ''));
+                  eff_b_code := BTRIM(COALESCE(r_b_code, ''));
+                  eff_sup := BTRIM(COALESCE(r_nm, ''));
+                END IF;
+              EXCEPTION WHEN OTHERS THEN
+                NULL;
+              END;
+            END IF;
+
+            IF sqc_found AND (eff_b_id <> '' OR eff_b_code <> '') THEN
+              IF (eff_b_id <> '' AND eff_b_id = NEW.id)
+                 OR (eff_b_code <> '' AND LOWER(eff_b_code) = LOWER(COALESCE(NEW.booking_code, ''))) THEN
+                RETURN NEW;
+              END IF;
+              RAISE EXCEPTION 'CROSS_BOOKING_SQC_SYNC_BLOCKED: SQC % belongs to another booking (% / %)',
+                new_sqc_id, eff_b_code, eff_b_id;
+            END IF;
+
+            IF new_sqc_id = NULLIF(BTRIM(COALESCE(OLD.data->>'rolledBackMismatchedSqcId', '')), '')
+               OR (jsonb_typeof(OLD.data->'rolledBackMismatchedSqcIds') = 'array'
+                   AND (OLD.data->'rolledBackMismatchedSqcIds') ? new_sqc_id) THEN
+              RAISE EXCEPTION 'ROLLED_BACK_SQC_SYNC_BLOCKED: SQC % was previously rolled back on %',
+                new_sqc_id, NEW.booking_code;
+            END IF;
+
+            IF sqc_found AND NOT "${schema}".are_booking_sqc_suppliers_compatible(NEW.supplier_name, NEW.supplier_id, eff_sup) THEN
+              RAISE EXCEPTION 'CROSS_SUPPLIER_SQC_SYNC_BLOCKED: SQC % supplier (%) incompatible with booking % supplier (%)',
+                new_sqc_id, eff_sup, NEW.booking_code, NEW.supplier_name;
+            END IF;
+
+            RETURN NEW;
+          END;
+          $$;
+        `);
+
+        await query(`
+          DROP TRIGGER IF EXISTS "trg_guard_subcontractor_booking_sqc_link"
+          ON "${schema}"."subcontractor_bookings";
+          CREATE TRIGGER "trg_guard_subcontractor_booking_sqc_link"
+          BEFORE UPDATE ON "${schema}"."subcontractor_bookings"
+          FOR EACH ROW
+          EXECUTE FUNCTION "${schema}".guard_subcontractor_booking_sqc_link();
+        `);
+
+        await markMigrationApplied('subcontractor_booking_sqc_guard_trigger_v1');
+        migrationLogs.push(`🛡️ Installed PostgreSQL SQC cross-supplier/cross-booking guard trigger in ${schema}`);
+      } catch (guardErr: any) {
+        console.warn(`⚠️ Could not install subcontractor_booking_sqc_guard_trigger_v1:`, guardErr?.message);
+        migrationLogs.push(`⚠️ SQC guard trigger warning: ${guardErr?.message}`);
+      }
     }
 
     console.log(`📡 ISO-DB: Migrations completed successfully in schema ${schema}`);

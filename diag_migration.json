@@ -1,6 +1,6 @@
 {
   "schema": "appQAQC",
-  "timestamp": "2026-11-29T06:57:02.250Z",
+  "timestamp": "2026-12-05T14:57:33.337Z",
   "logs": [
     "✅ Ensured table audit_logs exists in appQAQC",
     "✅ Ensured table status_history exists in appQAQC",
@@ -42,7 +42,6 @@
     "✅ Ensured subcontractor booking & inspection tables exist in appQAQC",
     "✅ Ensured inspection_traceability_index & B-Tree indexes exist in appQAQC",
     "✅ Ensured password_resets table exists in appQAQC",
-    "✅ Ensured storage_drive_map table exists in appQAQC",
-    "✅ Ensured uq_suppliers_norm_name_active partial unique index on appQAQC.suppliers"
+    "✅ Ensured storage_drive_map table exists in appQAQC"
   ]
 }
