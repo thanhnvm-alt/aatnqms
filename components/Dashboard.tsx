@@ -274,6 +274,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ dashboardStats, user, user
   const projectLabels = useMemo(() => {
     const map: Record<string, string> = {};
     projectOptions.forEach(p => {
+      if (!p.ma_ct || !String(p.ma_ct).trim()) return;
       map[p.ma_ct] = `${p.ten_ct || p.name || p.ma_ct} (${p.ma_ct})`;
     });
     return map;
@@ -309,7 +310,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ dashboardStats, user, user
         'VẬT TƯ', 'GCN', 'LẮP ĐẶT'
       ])),
       types: Object.keys(MODULE_CONFIG),
-      projects: projectOptions.map(p => p.ma_ct),
+      projects: Array.from(
+        new Set(
+          projectOptions
+            .flatMap(p => String(p.ma_ct || '').split(',').map(s => s.trim()).filter(Boolean))
+        )
+      ),
       statuses: [InspectionStatus.DRAFT, InspectionStatus.PENDING, InspectionStatus.VERIFIED, InspectionStatus.APPROVED, InspectionStatus.LOCKED, InspectionStatus.REJECTED, InspectionStatus.FLAGGED],
       stages: allStages
     };

@@ -1704,6 +1704,9 @@ export interface ApprovalMineScope {
 const ONE_TIER_SQL_TYPES = ['IQC', 'SITE'];
 const PENDING_LIKE_SQL_STATUSES = ['pending', 'submitted', 'flagged', 'in_progress'];
 
+const PROJECT_TOKENS_SQL_EXPR = (col = 'ma_ct') =>
+  `string_to_array(REGEXP_REPLACE(UPPER(TRIM(COALESCE(${col}, ''))), '[[:space:]]*,[[:space:]]*', ',', 'g'), ',')`;
+
 export function buildInspectionsWhereClause(
   filters: any = {},
   options: { includeProject?: boolean; includeDateBounds?: boolean } = {}
@@ -1815,12 +1818,18 @@ export function buildInspectionsWhereClause(
         const hasUnassigned = projList.includes('__UNASSIGNED__');
         const named = projList.filter((p) => p !== '__UNASSIGNED__').map((p) => p.toUpperCase());
         if (hasUnassigned && named.length > 0) {
-          clauses.push(`((ma_ct IS NULL OR TRIM(ma_ct) = '') OR UPPER(TRIM(ma_ct)) = ANY($${idx++}))`);
+          const pIdx = idx++;
+          clauses.push(
+            `((ma_ct IS NULL OR TRIM(ma_ct) = '') OR UPPER(TRIM(COALESCE(ma_ct, ''))) = ANY($${pIdx}) OR ${PROJECT_TOKENS_SQL_EXPR('ma_ct')} && $${pIdx}::text[])`
+          );
           params.push(named);
         } else if (hasUnassigned) {
           clauses.push(`(ma_ct IS NULL OR TRIM(ma_ct) = '')`);
         } else {
-          clauses.push(`UPPER(TRIM(ma_ct)) = ANY($${idx++})`);
+          const pIdx = idx++;
+          clauses.push(
+            `(UPPER(TRIM(COALESCE(ma_ct, ''))) = ANY($${pIdx}) OR ${PROJECT_TOKENS_SQL_EXPR('ma_ct')} && $${pIdx}::text[])`
+          );
           params.push(named);
         }
       }
@@ -1885,12 +1894,102 @@ export async function getInspectionsProjects(filters: any = {}): Promise<{ ma_ct
     ORDER BY ten_ct ASC NULLS LAST, ma_ct ASC
   `;
 
-  const res = await query(sql, params);
-  return res.rows.map((r: any) => ({
-    ma_ct: r.ma_ct || '',
-    ten_ct: r.ten_ct || '',
-    count: Number(r.count || 0),
-  }));
+  const [res, projectsMasterRes] = await Promise.all([
+    query(sql, params),
+    query(
+      `SELECT ma_ct, name FROM ${SCHEMA}.projects WHERE deleted_at IS NULL AND ma_ct IS NOT NULL AND TRIM(ma_ct) <> ''`
+    ).catch(() => ({ rows: [] })),
+  ]);
+
+  const canonicalNames = new Map<string, string>();
+  for (const pr of projectsMasterRes.rows) {
+    const codeKey = String(pr.ma_ct || '').trim().toUpperCase();
+    const nameVal = String(pr.name || '').trim();
+    if (codeKey && nameVal && !canonicalNames.has(codeKey)) {
+      canonicalNames.set(codeKey, nameVal);
+    }
+  }
+
+  const singleRowNames = new Map<string, string>();
+  for (const r of res.rows) {
+    const rawCode = String(r.ma_ct || '').trim();
+    const rawName = String(r.ten_ct || '').trim();
+    if (rawCode && !rawCode.includes(',') && rawName) {
+      const k = rawCode.toUpperCase();
+      if (!singleRowNames.has(k)) singleRowNames.set(k, rawName);
+    }
+  }
+
+  const aggregated = new Map<string, { ma_ct: string; ten_ct: string; count: number }>();
+
+  for (const r of res.rows) {
+    const rawCode = String(r.ma_ct || '').trim();
+    const rawName = String(r.ten_ct || '').trim();
+    const rowCount = Number(r.count || 0);
+
+    if (!rawCode) {
+      const existing = aggregated.get('');
+      if (existing) {
+        existing.count += rowCount;
+        if (!existing.ten_ct && rawName) existing.ten_ct = rawName;
+      } else {
+        aggregated.set('', { ma_ct: '', ten_ct: rawName, count: rowCount });
+      }
+      continue;
+    }
+
+    const rawTokens = rawCode.split(',').map((t) => t.trim()).filter(Boolean);
+    const seenTokenKeys = new Set<string>();
+    const uniqueTokens: string[] = [];
+    for (const tok of rawTokens) {
+      const upper = tok.toUpperCase();
+      if (!seenTokenKeys.has(upper)) {
+        seenTokenKeys.add(upper);
+        uniqueTokens.push(tok);
+      }
+    }
+
+    const nameParts = rawName.includes(',')
+      ? rawName.split(',').map((p) => p.trim()).filter(Boolean)
+      : [];
+    const canUsePositionalName = uniqueTokens.length > 1 && nameParts.length === uniqueTokens.length;
+
+    uniqueTokens.forEach((tok, idxPos) => {
+      const key = tok.toUpperCase();
+      let resolvedName = '';
+      if (uniqueTokens.length === 1) {
+        resolvedName = rawName || canonicalNames.get(key) || '';
+      } else {
+        resolvedName =
+          singleRowNames.get(key) ||
+          (canUsePositionalName ? nameParts[idxPos] : '') ||
+          canonicalNames.get(key) ||
+          rawName;
+      }
+
+      const existing = aggregated.get(key);
+      if (existing) {
+        existing.count += rowCount;
+        if (!existing.ten_ct && resolvedName) existing.ten_ct = resolvedName;
+      } else {
+        aggregated.set(key, {
+          ma_ct: tok,
+          ten_ct: resolvedName,
+          count: rowCount,
+        });
+      }
+    });
+  }
+
+  return Array.from(aggregated.values()).sort((a, b) => {
+    const nameA = a.ten_ct || '';
+    const nameB = b.ten_ct || '';
+    if (!nameA && nameB) return 1;
+    if (nameA && !nameB) return -1;
+    const cmpName = nameA.localeCompare(nameB, 'vi');
+    if (cmpName !== 0) return cmpName;
+    return a.ma_ct.localeCompare(b.ma_ct, 'vi');
+  });
 }
 
 export async function getInspectionsList(filters: any = {}, page: number = 1, limit: number = 200): Promise<{ items: Inspection[], total: number }> {
@@ -5654,7 +5753,7 @@ export async function getNcrs(filters: any = {}, page: number = 1, limit: number
       const exactIdx = args.length;
       args.push(namedPatterns);
       const patIdx = args.length;
-      where += ` AND ((COALESCE(TRIM(i.ma_ct), '') = '') OR UPPER(TRIM(COALESCE(i.ma_ct, ''))) = ANY($${exactIdx}) OR COALESCE(i.ten_ct, '') ILIKE ANY($${patIdx}) OR COALESCE(n.data, '') ILIKE ANY($${patIdx}) OR COALESCE(n.description, '') ILIKE ANY($${patIdx}))`;
+      where += ` AND ((COALESCE(TRIM(i.ma_ct), '') = '') OR UPPER(TRIM(COALESCE(i.ma_ct, ''))) = ANY($${exactIdx}) OR ${PROJECT_TOKENS_SQL_EXPR('i.ma_ct')} && $${exactIdx}::text[] OR COALESCE(i.ten_ct, '') ILIKE ANY($${patIdx}) OR COALESCE(n.data, '') ILIKE ANY($${patIdx}) OR COALESCE(n.description, '') ILIKE ANY($${patIdx}))`;
     } else if (hasUnassigned) {
       where += ` AND COALESCE(TRIM(i.ma_ct), '') = ''`;
     } else {
@@ -5662,7 +5761,7 @@ export async function getNcrs(filters: any = {}, page: number = 1, limit: number
       const exactIdx = args.length;
       args.push(namedPatterns);
       const patIdx = args.length;
-      where += ` AND (UPPER(TRIM(COALESCE(i.ma_ct, ''))) = ANY($${exactIdx}) OR COALESCE(i.ma_ct, '') ILIKE ANY($${patIdx}) OR COALESCE(i.ten_ct, '') ILIKE ANY($${patIdx}) OR COALESCE(n.data, '') ILIKE ANY($${patIdx}) OR COALESCE(n.description, '') ILIKE ANY($${patIdx}))`;
+      where += ` AND (UPPER(TRIM(COALESCE(i.ma_ct, ''))) = ANY($${exactIdx}) OR ${PROJECT_TOKENS_SQL_EXPR('i.ma_ct')} && $${exactIdx}::text[] OR COALESCE(i.ten_ct, '') ILIKE ANY($${patIdx}) OR COALESCE(n.data, '') ILIKE ANY($${patIdx}) OR COALESCE(n.description, '') ILIKE ANY($${patIdx}))`;
     }
   }
 

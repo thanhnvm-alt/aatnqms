@@ -4,12 +4,20 @@ export interface M03UserLike {
   name?: string | null;
   role?: string | null;
   roleUpper?: string | null;
+  position?: string | null;
+  to_qc?: string | null;
+  toQC?: string | null;
+  phong_ban?: string | null;
+  phongBan?: string | null;
+  bo_phan?: string | null;
+  boPhan?: string | null;
   la_to_truong?: boolean | null;
   allowedModules?: string[] | null;
   allowed_modules?: string[] | null;
   userPermissions?: any[] | string | null;
   user_permissions?: any[] | string | null;
   permissions?: any[] | string | null;
+  rolePermissions?: any[] | string | null;
   [key: string]: any;
 }
 
@@ -56,6 +64,29 @@ function parseArrayField<T = any>(raw: any): T[] {
   return [];
 }
 
+function normalizeUpper(val: any): string {
+  return String(val || '').toUpperCase().trim();
+}
+
+export function hasQcProfileMarker(user: M03UserLike | null | undefined): boolean {
+  if (!user) return false;
+  const toQc = String(user.to_qc ?? user.toQC ?? '').trim();
+  if (toQc) return true;
+  const orgText = [
+    user.position,
+    user.phong_ban ?? user.phongBan,
+    user.bo_phan ?? user.boPhan,
+  ]
+    .map((v) => String(v || '').toLowerCase())
+    .join(' ');
+  return (
+    orgText.includes('qc') ||
+    orgText.includes('qa') ||
+    orgText.includes('chất lượng') ||
+    orgText.includes('chat luong')
+  );
+}
+
 export function extractUserPermissionsList(
   user: M03UserLike | null | undefined,
   rolesList: any[] = []
@@ -63,22 +94,60 @@ export function extractUserPermissionsList(
   if (!user) return [];
   const raw = user.userPermissions ?? user.user_permissions ?? user.permissions;
   const userPerms = parseArrayField(raw);
-  if (userPerms.length > 0) return userPerms;
+  const explicitModules = new Set(
+    userPerms
+      .map((p: any) => normalizeUpper(p?.moduleId))
+      .filter(Boolean)
+  );
+  const combined: any[] = [...userPerms];
 
-  const roleUpper = String(user.role || user.roleUpper || '').toUpperCase().trim();
-  if (roleUpper && Array.isArray(rolesList) && rolesList.length > 0) {
-    const roleObj = rolesList.find(
-      (r: any) =>
-        r &&
-        typeof r === 'object' &&
-        (String(r.id || '').toUpperCase() === roleUpper ||
-          String(r.name || '').toUpperCase() === roleUpper)
-    );
-    if (roleObj) {
-      return parseArrayField(roleObj.permissions);
+  const appendNonOverridden = (sourcePerms: any[]) => {
+    for (const rp of sourcePerms) {
+      const rpMod = normalizeUpper(rp?.moduleId);
+      if (!rpMod) continue;
+      if (explicitModules.size === 0 || !explicitModules.has(rpMod)) {
+        combined.push(rp);
+      }
+    }
+  };
+
+  // Server-injected merged role + position permissions from getAuthenticatedUserContext
+  const serverRolePerms = parseArrayField(user.rolePermissions);
+  if (serverRolePerms.length > 0) {
+    appendNonOverridden(serverRolePerms);
+  }
+
+  // Client-side rolesList resolution (role + position)
+  const roleUpper = normalizeUpper(user.role || user.roleUpper);
+  const posUpper = normalizeUpper(user.position);
+  if (Array.isArray(rolesList) && rolesList.length > 0) {
+    if (roleUpper) {
+      const roleObj = rolesList.find(
+        (r: any) =>
+          r &&
+          typeof r === 'object' &&
+          !r.isPosition &&
+          (normalizeUpper(r.id) === roleUpper || normalizeUpper(r.name) === roleUpper)
+      );
+      if (roleObj) {
+        appendNonOverridden(parseArrayField(roleObj.permissions));
+      }
+    }
+    if (posUpper) {
+      const posObj = rolesList.find(
+        (r: any) =>
+          r &&
+          typeof r === 'object' &&
+          Boolean(r.isPosition) &&
+          (normalizeUpper(r.id) === posUpper || normalizeUpper(r.name) === posUpper)
+      );
+      if (posObj) {
+        appendNonOverridden(parseArrayField(posObj.permissions));
+      }
     }
   }
-  return [];
+
+  return combined;
 }
 
 export function extractAllowedModules(
@@ -86,27 +155,48 @@ export function extractAllowedModules(
   rolesList: any[] = []
 ): string[] {
   if (!user) return [];
-  const direct = parseArrayField<string>(user.allowedModules ?? user.allowed_modules).map((m) =>
-    String(m || '').toUpperCase().trim()
+  const merged = new Set<string>(
+    parseArrayField<string>(user.allowedModules ?? user.allowed_modules)
+      .map((m) => normalizeUpper(m))
+      .filter(Boolean)
   );
-  if (direct.length > 0) return direct;
 
-  const roleUpper = String(user.role || user.roleUpper || '').toUpperCase().trim();
-  if (roleUpper && Array.isArray(rolesList) && rolesList.length > 0) {
-    const roleObj = rolesList.find(
-      (r: any) =>
-        r &&
-        typeof r === 'object' &&
-        (String(r.id || '').toUpperCase() === roleUpper ||
-          String(r.name || '').toUpperCase() === roleUpper)
-    );
-    if (roleObj) {
-      return parseArrayField<string>(roleObj.allowedModules).map((m) =>
-        String(m || '').toUpperCase().trim()
+  const roleUpper = normalizeUpper(user.role || user.roleUpper);
+  const posUpper = normalizeUpper(user.position);
+  if (Array.isArray(rolesList) && rolesList.length > 0) {
+    if (roleUpper) {
+      const roleObj = rolesList.find(
+        (r: any) =>
+          r &&
+          typeof r === 'object' &&
+          !r.isPosition &&
+          (normalizeUpper(r.id) === roleUpper || normalizeUpper(r.name) === roleUpper)
       );
+      if (roleObj) {
+        parseArrayField<string>(roleObj.allowedModules).forEach((m) => {
+          const norm = normalizeUpper(m);
+          if (norm) merged.add(norm);
+        });
+      }
+    }
+    if (posUpper) {
+      const posObj = rolesList.find(
+        (r: any) =>
+          r &&
+          typeof r === 'object' &&
+          Boolean(r.isPosition) &&
+          (normalizeUpper(r.id) === posUpper || normalizeUpper(r.name) === posUpper)
+      );
+      if (posObj) {
+        parseArrayField<string>(posObj.allowedModules).forEach((m) => {
+          const norm = normalizeUpper(m);
+          if (norm) merged.add(norm);
+        });
+      }
     }
   }
-  return [];
+
+  return Array.from(merged);
 }
 
 export function actionMatchesGrant(grantedActions: string[], requestedAction: string): boolean {
@@ -239,10 +329,25 @@ export function getM03Capabilities(
   const isManager = roleUpper === 'MANAGER';
   const isQa = roleUpper === 'QA';
   const isQcLead = roleUpper === 'QC_LEAD' || Boolean(user.la_to_truong);
-  const isQcInspector = roleUpper === 'QC_INSPECTOR' || roleUpper === 'QC';
   const isPurchasing = roleUpper === 'PURCHASING';
   const isVendor = roleUpper === 'VENDOR';
   const isManagerial = isAdmin || isManager || isQa || isQcLead;
+
+  const hasAnySqcCreate =
+    checkModuleActionPermission(user, rolesList, 'SQC_MAT', 'CREATE') ||
+    checkModuleActionPermission(user, rolesList, 'SQC_VT', 'CREATE') ||
+    checkModuleActionPermission(user, rolesList, 'SQC_BTP', 'CREATE') ||
+    checkModuleActionPermission(user, rolesList, 'SQC_TP', 'CREATE') ||
+    checkModuleActionPermission(user, rolesList, 'INSPECTIONS', 'CREATE') ||
+    checkModuleActionPermission(user, rolesList, 'LIST', 'CREATE');
+
+  // Support both explicit QC/QC_INSPECTOR roles and internal USER accounts acting as QC
+  // (granted SQC create permissions or tagged under QC team/department).
+  const isQcInspector =
+    !isVendor &&
+    (roleUpper === 'QC_INSPECTOR' ||
+      roleUpper === 'QC' ||
+      (!isPurchasing && (hasAnySqcCreate || hasQcProfileMarker(user))));
   const isQcPersonnel = isManagerial || isQcInspector;
 
   if (isAdmin) {
@@ -338,17 +443,10 @@ export function getM03Capabilities(
   const canAssignQc = (canView && hasSignPerm) || (canView && isManagerial);
   const canReconcile = canAssignQc;
 
-  // Inspection creation rights (SQC_MAT/SQC_VT, SQC_BTP, SQC_TP, INSPECTIONS, LIST)
-  const hasAnySqcCreate =
-    checkModuleActionPermission(user, rolesList, 'SQC_MAT', 'CREATE') ||
-    checkModuleActionPermission(user, rolesList, 'SQC_VT', 'CREATE') ||
-    checkModuleActionPermission(user, rolesList, 'SQC_BTP', 'CREATE') ||
-    checkModuleActionPermission(user, rolesList, 'SQC_TP', 'CREATE') ||
-    checkModuleActionPermission(user, rolesList, 'INSPECTIONS', 'CREATE') ||
-    checkModuleActionPermission(user, rolesList, 'LIST', 'CREATE');
-
   const canInspectAny = canView && isManagerial && (hasAnySqcCreate || isManager || isQa || isQcLead);
-  const canInspectAssigned = canView && isQcPersonnel && (hasAnySqcCreate || isManagerial);
+  // Allow internal staff (including role USER with M03 view) to trigger assignment reminders
+  // and execute assigned SQC inspections; per-booking checks verify exact assignment match.
+  const canInspectAssigned = canView && !isVendor && (isQcPersonnel || hasAnySqcCreate || !isPurchasing);
 
   const canViewInspections =
     checkModuleActionPermission(user, rolesList, 'LIST', 'VIEW') ||
@@ -456,11 +554,12 @@ export function canInspectM03Booking(
   const st = String(booking.status || '').toUpperCase().trim();
   if (st === 'COMPLETED' || st === 'CANCELLED') return false;
 
+  const roleUpper = String(user.role || user.roleUpper || '').toUpperCase().trim();
+  if (roleUpper === 'GUEST' || roleUpper === 'VENDOR') return false;
+  if (roleUpper === 'ADMIN') return true;
+
   const caps = getM03Capabilities(user, rolesList);
   if (!caps.canView) return false;
-
-  const roleUpper = String(user.role || user.roleUpper || '').toUpperCase().trim();
-  if (roleUpper === 'ADMIN') return true;
 
   const mappedModule = mapSqcTypeToModuleId(booking.sqcType);
   const rawSqc = String(booking.sqcType || 'SQC_BTP').toUpperCase().trim();
@@ -470,22 +569,51 @@ export function canInspectM03Booking(
     checkModuleActionPermission(user, rolesList, 'INSPECTIONS', 'CREATE') ||
     checkModuleActionPermission(user, rolesList, 'LIST', 'CREATE');
 
-  if (caps.isManagerial && (hasSpecificSqcCreate || roleUpper === 'MANAGER' || roleUpper === 'QA' || roleUpper === 'QC_LEAD' || Boolean(user.la_to_truong))) {
-    return true;
-  }
+  const hasAnySqcCreate =
+    hasSpecificSqcCreate ||
+    checkModuleActionPermission(user, rolesList, 'SQC_MAT', 'CREATE') ||
+    checkModuleActionPermission(user, rolesList, 'SQC_VT', 'CREATE') ||
+    checkModuleActionPermission(user, rolesList, 'SQC_BTP', 'CREATE') ||
+    checkModuleActionPermission(user, rolesList, 'SQC_TP', 'CREATE');
 
-  const isQcRole = roleUpper === 'QC_INSPECTOR' || roleUpper === 'QC';
-  if (!isQcRole || !hasSpecificSqcCreate) {
-    return false;
+  if (
+    caps.isManagerial &&
+    (hasAnySqcCreate ||
+      roleUpper === 'MANAGER' ||
+      roleUpper === 'QA' ||
+      roleUpper === 'QC_LEAD' ||
+      Boolean(user.la_to_truong))
+  ) {
+    return true;
   }
 
   const hasAssignedQc = Boolean(
     String(booking.assignedQcId || '').trim() || String(booking.assignedQcName || '').trim()
   );
   if (hasAssignedQc) {
+    // Confirmed Decision 1 & 2:
+    // Any internal user explicitly assigned to this booking (including role USER
+    // or QC missing explicit SQC_TP permission on Thành phẩm bookings) sees Nghiệm Thu
+    // and can perform the inspection, while unassigned colleagues cannot.
     return isAssignedQcForBooking(user, booking);
   }
-  return true;
+
+  // Unassigned bookings: allow internal staff with matching SQC create permissions
+  // (including role USER with SQC perms), or QC-profile personnel with any SQC create perm.
+  const isPurchasing = roleUpper === 'PURCHASING';
+  if (isPurchasing && !hasSpecificSqcCreate) {
+    return false;
+  }
+  if (hasSpecificSqcCreate) {
+    return true;
+  }
+  if (
+    (roleUpper === 'QC_INSPECTOR' || roleUpper === 'QC' || hasQcProfileMarker(user)) &&
+    hasAnySqcCreate
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function canViewM03RelatedSqc(
@@ -496,11 +624,27 @@ export function canViewM03RelatedSqc(
   if (!user) return false;
   const roleUpper = String(user.role || user.roleUpper || '').toUpperCase().trim();
   if (roleUpper === 'ADMIN') return true;
+  if (roleUpper === 'GUEST' || roleUpper === 'VENDOR') return false;
   const sqcModule = mapSqcTypeToModuleId(reportType);
-  return (
+  const directMatch =
     checkModuleActionPermission(user, rolesList, 'LIST', 'VIEW') ||
     checkModuleActionPermission(user, rolesList, 'INSPECTIONS', 'VIEW') ||
     checkModuleActionPermission(user, rolesList, sqcModule, 'VIEW') ||
-    (reportType ? checkModuleActionPermission(user, rolesList, String(reportType).toUpperCase(), 'VIEW') : false)
-  );
+    (reportType ? checkModuleActionPermission(user, rolesList, String(reportType).toUpperCase(), 'VIEW') : false);
+  if (directMatch) return true;
+
+  // If the user has M03 view and any SQC inspect/view rights, allow opening linked SQC reports
+  // (e.g. SQC_TP inspected cross-type by a QC with SQC_BTP/SQC_MAT permissions).
+  const isSqcReport = !reportType || String(reportType).toUpperCase().trim().startsWith('SQC');
+  if (isSqcReport && canViewM03(user, rolesList)) {
+    return (
+      checkModuleActionPermission(user, rolesList, 'SQC_MAT', 'VIEW') ||
+      checkModuleActionPermission(user, rolesList, 'SQC_VT', 'VIEW') ||
+      checkModuleActionPermission(user, rolesList, 'SQC_BTP', 'VIEW') ||
+      checkModuleActionPermission(user, rolesList, 'SQC_TP', 'VIEW') ||
+      checkModuleActionPermission(user, rolesList, 'SQC_MAT', 'CREATE') ||
+      checkModuleActionPermission(user, rolesList, 'SQC_BTP', 'CREATE')
+    );
+  }
+  return false;
 }

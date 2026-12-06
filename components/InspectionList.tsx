@@ -427,8 +427,8 @@ export const InspectionList: React.FC<InspectionListProps> = ({
               'VẬT TƯ', 'GCN', 'LẮP ĐẶT'
           ])),
           projects: Array.from(new Set([
-              ...projects.map(p => p.ma_ct),
-              ...inspections.map(i => i.ma_ct).filter((s): s is string => !!s)
+              ...projects.flatMap(p => String(p.ma_ct || '').split(',').map(s => s.trim()).filter(Boolean)),
+              ...inspections.flatMap(i => String(i.ma_ct || '').split(',').map(s => s.trim()).filter(Boolean))
           ])).sort(),
           types: Object.keys(MODULE_CONFIG),
           statuses: [
@@ -708,9 +708,14 @@ export const InspectionList: React.FC<InspectionListProps> = ({
       
       if (selectedProjectDesktop !== null && selectedProjectDesktop !== 'ALL') {
           if (selectedProjectDesktop === '__UNASSIGNED__') {
-              itemsForProject = itemsForProject.filter(i => !i.ma_ct || i.ma_ct === '');
+              itemsForProject = itemsForProject.filter(i => !i.ma_ct || i.ma_ct.trim() === '');
           } else {
-              itemsForProject = itemsForProject.filter(i => (i.ma_ct || '').trim().toUpperCase() === selectedProjectDesktop.trim().toUpperCase());
+              const targetCode = selectedProjectDesktop.trim().toUpperCase();
+              itemsForProject = itemsForProject.filter(i => {
+                  const raw = (i.ma_ct || '').trim().toUpperCase();
+                  if (raw === targetCode) return true;
+                  return raw.split(',').map(s => s.trim()).filter(Boolean).includes(targetCode);
+              });
           }
       }
       
@@ -721,6 +726,34 @@ export const InspectionList: React.FC<InspectionListProps> = ({
     const sum = dates && dates.length > 0 ? dates.reduce((acc, d) => acc + (Number(d.count) || 0), 0) : 0;
     return sum || total;
   }, [dates, total]);
+
+  const allProjectsTotalCount = useMemo(() => {
+    if (filterProject.length === 0) {
+      if (selectedDateDesktop === 'ALL' && totalInspectionsCount > 0) {
+        return totalInspectionsCount;
+      }
+      if (selectedDateDesktop && selectedDateDesktop !== 'ALL') {
+        if (selectedDateDesktop === 'KHÔNG RÕ NGÀY' || selectedDateDesktop === '---') {
+          const foundNoDate = nestedDatesTree.noDateDates.find(d => d.dateKey === selectedDateDesktop);
+          if (foundNoDate) return foundNoDate.count;
+        } else {
+          for (const yr of nestedDatesTree.tree) {
+            for (const mo of yr.months) {
+              const foundDate = mo.dates.find(d => d.dateKey === selectedDateDesktop);
+              if (foundDate) return foundDate.count;
+            }
+          }
+        }
+      } else if (selectedMonthDesktop) {
+        const yStr = String(selectedMonthDesktop.year);
+        const mStr = String(selectedMonthDesktop.month).padStart(2, '0');
+        const foundYr = nestedDatesTree.tree.find(y => y.year === yStr);
+        const foundMo = foundYr?.months.find(m => m.month === mStr);
+        if (foundMo) return foundMo.count;
+      }
+    }
+    return desktopProjectsList.reduce((acc, p) => acc + (p.count || 0), 0);
+  }, [filterProject.length, selectedDateDesktop, selectedMonthDesktop, nestedDatesTree, totalInspectionsCount, desktopProjectsList]);
 
   return (
     <div className="h-full flex flex-col bg-[#f8fafc] font-sans no-scroll-x">
@@ -1122,7 +1155,7 @@ export const InspectionList: React.FC<InspectionListProps> = ({
                                         <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium mt-0.5">Xem toàn bộ hạng mục</span>
                                     </div>
                                     <span className={`text-[11px] font-bold px-2.5 py-1 rounded-md shrink-0 ${selectedProjectDesktop === 'ALL' ? 'bg-blue-200 text-blue-800' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'}`}>
-                                        {desktopProjectsList.reduce((acc, p) => acc + (p.count || 0), 0)}
+                                        {allProjectsTotalCount}
                                     </span>
                                 </button>
 
@@ -1428,7 +1461,7 @@ export const InspectionList: React.FC<InspectionListProps> = ({
                                         <span className="text-[10px] text-slate-500 dark:text-slate-400">Xem toàn bộ hạng mục</span>
                                     </div>
                                     <span className={`text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded-sm font-bold ${selectedProjectDesktop === 'ALL' ? 'bg-blue-200 text-blue-800' : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'}`}>
-                                        {desktopProjectsList.reduce((acc, p) => acc + (p.count || 0), 0)}
+                                        {allProjectsTotalCount}
                                     </span>
                                 </div>
                             </button>
