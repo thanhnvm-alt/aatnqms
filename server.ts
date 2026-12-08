@@ -209,6 +209,15 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
+app.get('/api/auth/me', (req: any, res) => {
+  if (!req.authUser) {
+    return res.status(401).json({
+      error: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại.',
+    });
+  }
+  return res.json({ user: req.authUser });
+});
+
 app.post('/api/auth/change-password', async (req: any, res) => {
   try {
     const userId = req.authUser?.id;
@@ -1143,6 +1152,16 @@ app.get('/api/inspections/projects', async (req: any, res) => {
   try {
     const projects = await dbService.getInspectionsProjects(buildInspectionFilterWithApprovalScope(req));
     res.json(projects);
+  } catch (err: any) {
+    sendErr(res, err);
+  }
+});
+
+app.get('/api/inspections/filter-options', async (req: any, res) => {
+  try {
+    const forceRefresh = String(req.query.refresh || '') === '1';
+    const options = await dbService.getInspectionsFilterOptions(forceRefresh);
+    res.json(options);
   } catch (err: any) {
     sendErr(res, err);
   }

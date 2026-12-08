@@ -1270,7 +1270,11 @@ export const ProjectDetail: React.FC<ProjectDetailProps> = ({
                       const baseRecord = (__baseInspection && __baseInspection.id === id) ? __baseInspection : fullDetailData;
                       const updated = { ...baseRecord, ...cleanExtra };
                       if (cleanExtra?.status) {
-                        updated.status = cleanExtra.status;
+                        const explicitUpper = String(cleanExtra.status).toUpperCase();
+                        updated.status =
+                          (sig || cleanExtra?.managerSignature) && explicitUpper === 'VERIFIED'
+                            ? InspectionStatus.APPROVED
+                            : (explicitUpper as InspectionStatus);
                       } else if (sig || cleanExtra?.managerSignature) {
                         updated.status = InspectionStatus.APPROVED;
                       }

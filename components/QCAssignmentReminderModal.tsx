@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { User } from '../types';
 import { getM03Capabilities, canInspectM03Booking } from '../src/utils/m03Rbac';
 import { Bell, Calendar, Building2, MapPin, CheckCircle, ArrowRight, X, PenTool, Package } from 'lucide-react';
-import { fetchSubcontractorBookings } from '../services/apiService';
+import { fetchSubcontractorBookings, hasValidStoredAuthToken, isAuthExpiredError } from '../services/apiService';
 
 interface PendingAssignmentItem {
   id: string;
@@ -39,17 +39,29 @@ export const QCAssignmentReminderModal: React.FC<QCAssignmentReminderModalProps>
   const m03Caps = React.useMemo(() => getM03Capabilities(currentUser, rolesList), [currentUser, rolesList]);
 
   React.useEffect(() => {
-    if (currentUser?.id && m03Caps.canView && (m03Caps.canInspectAny || m03Caps.canInspectAssigned)) {
+    if (
+      currentUser?.id &&
+      currentUser.role !== 'GUEST' &&
+      hasValidStoredAuthToken() &&
+      m03Caps.canView &&
+      (m03Caps.canInspectAny || m03Caps.canInspectAssigned)
+    ) {
       loadPendingAssignments();
     } else {
       setPendingItems([]);
     }
-  }, [currentUser?.id, currentUser?.name, m03Caps.canView, m03Caps.canInspectAny, m03Caps.canInspectAssigned]);
+  }, [currentUser?.id, currentUser?.name, currentUser?.role, m03Caps.canView, m03Caps.canInspectAny, m03Caps.canInspectAssigned]);
 
   const loadPendingAssignments = async () => {
     try {
       setLoading(true);
-      if (!currentUser?.id || !m03Caps.canView || (!m03Caps.canInspectAny && !m03Caps.canInspectAssigned)) {
+      if (
+        !currentUser?.id ||
+        currentUser.role === 'GUEST' ||
+        !hasValidStoredAuthToken() ||
+        !m03Caps.canView ||
+        (!m03Caps.canInspectAny && !m03Caps.canInspectAssigned)
+      ) {
         setPendingItems([]);
         return;
       }
@@ -101,8 +113,9 @@ export const QCAssignmentReminderModal: React.FC<QCAssignmentReminderModalProps>
 
       setPendingItems(serverPending);
     } catch (e) {
-      console.error("Failed to fetch pending assignment reminders:", e);
       setPendingItems([]);
+      if (isAuthExpiredError(e)) return;
+      console.error("Failed to fetch pending assignment reminders:", e);
     } finally {
       setLoading(false);
     }

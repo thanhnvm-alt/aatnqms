@@ -45,7 +45,10 @@ import {
   fetchProjects, 
   createNotification,
   fetchRoles,
-  fetchSubcontractorBookingById
+  fetchSubcontractorBookingById,
+  fetchCurrentSessionUser,
+  isAuthTokenClientValid,
+  isAuthExpiredError
 } from './services/apiService';
 import { Loader2, X, FileText, ChevronRight, Bell } from 'lucide-react';
 import { buildSqcPrefillFromBooking } from './src/utils/bookingDocuments';
@@ -177,6 +180,19 @@ const LoadingFallback = () => (
 
 const App = () => {
   const [user, setUser] = useState<User | null>(null);
+  const [isVerifyingSession, setIsVerifyingSession] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('share')) return false;
+      const localData = localStorage.getItem(AUTH_STORAGE_KEY) || sessionStorage.getItem(AUTH_STORAGE_KEY);
+      const authToken = localStorage.getItem('aatn_qms_token') || sessionStorage.getItem('aatn_qms_token');
+      return Boolean(localData && authToken && isAuthTokenClientValid(authToken));
+    } catch {
+      return false;
+    }
+  });
+  const [sessionNotice, setSessionNotice] = useState<string>('');
   const [isPublicView, setIsPublicView] = useState(false);
   const [shareId] = useState(() => {
     if (typeof window !== 'undefined') {
@@ -244,39 +260,24 @@ const App = () => {
     if (typeof window !== 'undefined') {
       (window as any).__QMS_MARK_MOUNTED__?.();
     }
-    const localData = safeStorageGet(AUTH_STORAGE_KEY);
-    const authToken = safeStorageGet('aatn_qms_token');
-    if (localData && authToken) {
-      try {
-        const parsedUser = JSON.parse(localData);
-        if (parsedUser?.role) {
-          setUser(parsedUser);
-          const initialView: ViewState = parsedUser.role === 'QC' ? 'LIST' : 'DASHBOARD';
-          setView(initialView);
-          if (initialView === 'LIST') setHasVisitedList(true);
-          if (typeof window !== 'undefined') {
-            const traceParam = new URLSearchParams(window.location.search).get('trace');
-            if (traceParam && !shareId) {
-              setQrTraceCode(traceParam.trim());
-            }
-          }
-        }
-      } catch (e) {
-        console.error("Auth hydrate failed", e);
-        safeStorageRemove(AUTH_STORAGE_KEY);
-        safeStorageRemove('aatn_qms_token');
-      }
-    } else if (localData && !authToken && !shareId) {
-      // Clear legacy pre-JWT session without a Bearer token so user cleanly logs in
+    let cancelled = false;
+
+    const clearStoredAuth = (notice?: string) => {
       safeStorageRemove(AUTH_STORAGE_KEY);
-    }
+      safeStorageRemove('aatn_qms_token');
+      if (!cancelled) {
+        setUser(null);
+        setIsVerifyingSession(false);
+        if (notice) setSessionNotice(notice);
+      }
+    };
 
     const startup = async () => {
       try {
         setIsDbReady(true);
         if (shareId) {
           const inspection = await fetchPublicInspectionById(shareId);
-          if (inspection) {
+          if (!cancelled && inspection) {
             setIsPublicView(true);
             setUser({
               id: 'guest',
@@ -289,9 +290,86 @@ const App = () => {
             setActiveInspection(inspection);
             setView('DETAIL');
           }
+          if (!cancelled) setIsVerifyingSession(false);
+          return;
         }
-      } catch (error) {
-        setIsDbReady(true);
+
+        const localData = safeStorageGet(AUTH_STORAGE_KEY);
+        const authToken = safeStorageGet('aatn_qms_token');
+        if (!localData || !authToken) {
+          if (localData && !authToken) {
+            clearStoredAuth();
+          } else if (!cancelled) {
+            setIsVerifyingSession(false);
+          }
+          return;
+        }
+
+        if (!isAuthTokenClientValid(authToken)) {
+          clearStoredAuth('Phiên đăng nhập trước đó đã hết hạn. Vui lòng đăng nhập lại.');
+          return;
+        }
+
+        let parsedUser: any = null;
+        try {
+          parsedUser = JSON.parse(localData);
+        } catch {
+          clearStoredAuth();
+          return;
+        }
+
+        if (!parsedUser?.role) {
+          clearStoredAuth();
+          return;
+        }
+
+        try {
+          const liveUser = await fetchCurrentSessionUser();
+          if (cancelled) return;
+          if (!liveUser) {
+            clearStoredAuth('Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại.');
+            return;
+          }
+          const { password, ...safeLiveUser } = { ...parsedUser, ...liveUser } as any;
+          let isLocal = false;
+          try { isLocal = Boolean(localStorage.getItem(AUTH_STORAGE_KEY)); } catch {}
+          safeStorageSet(isLocal ? 'local' : 'session', AUTH_STORAGE_KEY, JSON.stringify(safeLiveUser));
+          setSessionNotice('');
+          setUser(safeLiveUser as User);
+          const initialView: ViewState = safeLiveUser.role === 'QC' ? 'LIST' : 'DASHBOARD';
+          setView(initialView);
+          if (initialView === 'LIST') setHasVisitedList(true);
+          if (typeof window !== 'undefined') {
+            const traceParam = new URLSearchParams(window.location.search).get('trace');
+            if (traceParam) {
+              setQrTraceCode(traceParam.trim());
+            }
+          }
+        } catch (verifyErr) {
+          if (cancelled) return;
+          if (isAuthExpiredError(verifyErr)) {
+            clearStoredAuth('Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại.');
+          } else {
+            // Preserve local session on transient network/502 error
+            setUser(parsedUser);
+            const initialView: ViewState = parsedUser.role === 'QC' ? 'LIST' : 'DASHBOARD';
+            setView(initialView);
+            if (initialView === 'LIST') setHasVisitedList(true);
+            if (typeof window !== 'undefined') {
+              const traceParam = new URLSearchParams(window.location.search).get('trace');
+              if (traceParam) {
+                setQrTraceCode(traceParam.trim());
+              }
+            }
+          }
+        } finally {
+          if (!cancelled) setIsVerifyingSession(false);
+        }
+      } catch {
+        if (!cancelled) {
+          setIsDbReady(true);
+          setIsVerifyingSession(false);
+        }
       }
     };
     startup();
@@ -303,12 +381,15 @@ const App = () => {
         safeStorageRemove('aatn_qms_token');
         setDashboardStats(null);
         setUser(null);
+        setIsVerifyingSession(false);
+        setSessionNotice('Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại.');
         setActiveInspection(null);
         setView('DASHBOARD');
       }
     };
     window.addEventListener('qms-auth-expired', handleAuthExpired);
     return () => {
+      cancelled = true;
       window.removeEventListener('qms-auth-expired', handleAuthExpired);
     };
   }, []);
@@ -343,8 +424,8 @@ const App = () => {
     }
   }, [user, isDbReady, view, projectsPage, projectsSearch]);
 
-  const loadUsers = async () => { try { const data = await fetchUsers(); if (data?.length > 0) { setUsers(data); if (typeof window !== 'undefined') (window as any).__usersCache = data; } else { setUsers(MOCK_USERS); if (typeof window !== 'undefined') (window as any).__usersCache = MOCK_USERS; } } catch (e) { setUsers(MOCK_USERS); if (typeof window !== 'undefined') (window as any).__usersCache = MOCK_USERS; } };
-  const loadRoles = async () => { try { const data = await fetchRoles(); if (data?.length > 0) { setRoles(data); if (typeof window !== 'undefined') (window as any).__rolesCache = data; } } catch (e) { console.error("Load roles failed:", e); } };
+  const loadUsers = async () => { try { const data = await fetchUsers(); if (data?.length > 0) { setUsers(data); if (typeof window !== 'undefined') (window as any).__usersCache = data; } else { setUsers(MOCK_USERS); if (typeof window !== 'undefined') (window as any).__usersCache = MOCK_USERS; } } catch (e) { if (isAuthExpiredError(e)) return; setUsers(MOCK_USERS); if (typeof window !== 'undefined') (window as any).__usersCache = MOCK_USERS; } };
+  const loadRoles = async () => { try { const data = await fetchRoles(); if (data?.length > 0) { setRoles(data); if (typeof window !== 'undefined') (window as any).__rolesCache = data; } } catch (e) { if (isAuthExpiredError(e)) return; console.error("Load roles failed:", e); } };
   const loadWorkshops = async () => { try { const data = await fetchWorkshops(); if (data?.length > 0) setWorkshops(data); else setWorkshops(MOCK_WORKSHOPS); } catch (e) { setWorkshops(MOCK_WORKSHOPS); } };
   const loadTemplates = async () => { try { const data = await fetchTemplates(); if (data && Object.keys(data).length > 0) setTemplates(prev => ({ ...prev, ...data })); } catch (e) {} };
   
@@ -395,6 +476,7 @@ const App = () => {
   
   const handleLogin = (loggedInUser: User, remember: boolean) => {  
     const { password, ...safeUser } = loggedInUser; 
+    setSessionNotice('');
     setUser(safeUser as User); 
     safeStorageSet(remember ? 'local' : 'session', AUTH_STORAGE_KEY, JSON.stringify(safeUser)); 
     const nextView: ViewState = safeUser.role === 'QC' ? 'LIST' : 'DASHBOARD';
@@ -412,6 +494,7 @@ const App = () => {
   
   const handleLogout = () => { 
     hydratedForUserRef.current = null;
+    setSessionNotice('');
     setUser(null); 
     setView('DASHBOARD'); 
     setHasVisitedList(false);
@@ -518,10 +601,23 @@ const App = () => {
       const hasExplicitBookingCode = Object.prototype.hasOwnProperty.call(newInspection, 'booking_code');
       const fallbackBookingId = !activeInspection && !hasExplicitBookingId ? (initialFormState as any)?.booking_id : undefined;
       const fallbackBookingCode = !activeInspection && !hasExplicitBookingCode ? (initialFormState as any)?.booking_code : undefined;
+      const rawStatusUpper = String(newInspection.status || 'PENDING').trim().toUpperCase();
+      const shouldClearApprovals = rawStatusUpper === 'DRAFT' || rawStatusUpper === 'PENDING' || rawStatusUpper === 'SUBMITTED' || rawStatusUpper === 'REJECTED';
       const inspectionToSave: Inspection = {
         ...newInspection,
         ...(!hasExplicitBookingId && fallbackBookingId ? { booking_id: fallbackBookingId } : {}),
         ...(!hasExplicitBookingCode && fallbackBookingCode ? { booking_code: fallbackBookingCode } : {}),
+        ...(shouldClearApprovals
+          ? {
+              teamLeadSignature: '',
+              teamLeadName: '',
+              teamLeadDate: undefined,
+              managerSignature: '',
+              managerName: '',
+              managerDate: undefined,
+              l2BypassReason: undefined,
+            }
+          : {}),
       };
       await saveInspectionToSheet(inspectionToSave);
 
@@ -598,7 +694,16 @@ const App = () => {
     }
   };
 
-  if (!user) return <LoginPage onLoginSuccess={handleLogin} users={users} dbReady={isDbReady} />;
+  if (isVerifyingSession && !user) {
+    return (
+      <div className="min-h-[100dvh] bg-slate-50 dark:bg-[#0b1120] flex flex-col items-center justify-center p-6 text-slate-700 dark:text-slate-300">
+        <Loader2 className="w-8 h-8 text-blue-600 dark:text-blue-400 animate-spin mb-3" />
+        <p className="text-xs font-bold uppercase tracking-wider">Đang xác thực phiên đăng nhập...</p>
+      </div>
+    );
+  }
+
+  if (!user) return <LoginPage onLoginSuccess={handleLogin} users={users} dbReady={isDbReady} sessionNotice={sessionNotice} />;
 
   if (user.requirePasswordChange || user.require_password_change) {
     return (
@@ -741,9 +846,13 @@ const App = () => {
                       const baseRecord = (__baseInspection && __baseInspection.id === id) ? __baseInspection : activeInspection;
                       const updated = { ...baseRecord, ...cleanExtra };
 
-                      // Handle explicit status or default to APPROVED only if no explicit status provided
+                      // Handle explicit status or default to APPROVED; never allow L2 signature to store VERIFIED
                       if (cleanExtra?.status) {
-                        updated.status = String(cleanExtra.status).toUpperCase() as InspectionStatus;
+                        const explicitUpper = String(cleanExtra.status).toUpperCase();
+                        updated.status =
+                          (sig || cleanExtra?.managerSignature) && explicitUpper === 'VERIFIED'
+                            ? InspectionStatus.APPROVED
+                            : (explicitUpper as InspectionStatus);
                       } else if (sig || cleanExtra?.managerSignature) {
                         updated.status = InspectionStatus.APPROVED;
                       }

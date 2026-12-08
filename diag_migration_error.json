@@ -1,0 +1,5 @@
+{
+  "error": "hasMigrationApplied is not defined",
+  "stack": "ReferenceError: hasMigrationApplied is not defined\n    at runMigrations (/app/applet/services/migrationService.ts:1865:5)\n    at process.processTicksAndRejections (node:internal/process/task_queues:103:5)\n    at async main ([eval]:27:3)",
+  "timestamp": "2026-12-07T06:36:21.023Z"
+}

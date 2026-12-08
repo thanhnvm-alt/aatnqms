@@ -1,7 +1,7 @@
 
 import React, { useMemo, useState, useEffect } from 'react';
 import { Inspection, InspectionStatus, Priority, User, ViewState, Workshop, NCR } from '../types';
-import { fetchInspectionsProjects, fetchNcrs } from '../services/apiService';
+import { fetchInspectionsProjects, fetchNcrs, hasValidStoredAuthToken, isAuthExpiredError } from '../services/apiService';
 import { 
   PieChart, Pie, Cell, ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, ComposedChart, Line, CartesianGrid, Legend, LabelList
 } from 'recharts';
@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { SearchableSelect } from './SearchableSelect';
 import { DateRangePicker } from './DateRangePicker';
+import { encodeFilterArrayParam, parseFilterArrayParam } from '../src/utils/filterParams';
 import { Combobox } from '../src/components/qms';
 
 interface DashboardProps {
@@ -49,8 +50,7 @@ const MODULE_CONFIG: Record<string, { label: string }> = {
 };
 
 export const Dashboard: React.FC<DashboardProps> = ({ dashboardStats, user, users = [], workshops = [], filters, onLogout, onNavigate, onViewInspection, onFilterChange }) => {
-  const splitCsv = (val: any): string[] =>
-    val ? String(val).split(',').map((s) => s.trim()).filter((s) => s.length > 0 && s !== 'ALL') : [];
+  const splitCsv = (val: any): string[] => parseFilterArrayParam(val);
 
   const [isFilterOpen, setIsFilterOpen] = useState(false);
   const [filterQC, setFilterQC] = useState<string[]>(() => splitCsv(filters?.qc));
@@ -82,12 +82,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ dashboardStats, user, user
   const emitFilterChange = (overrides: Record<string, any> = {}) => {
     if (!onFilterChange) return;
     const next = {
-      qc: (overrides.qc ?? filterQC).join(','),
-      workshop: (overrides.workshop ?? filterWorkshop).join(','),
-      status: (overrides.status ?? filterStatus).join(','),
-      type: (overrides.type ?? filterType).join(','),
-      project: (overrides.project ?? filterProject).join(','),
-      stage: (overrides.stage ?? filterStage).join(','),
+      qc: encodeFilterArrayParam(overrides.qc ?? filterQC),
+      workshop: encodeFilterArrayParam(overrides.workshop ?? filterWorkshop),
+      status: encodeFilterArrayParam(overrides.status ?? filterStatus),
+      type: encodeFilterArrayParam(overrides.type ?? filterType),
+      project: encodeFilterArrayParam(overrides.project ?? filterProject),
+      stage: encodeFilterArrayParam(overrides.stage ?? filterStage),
       startDate: overrides.startDate !== undefined ? overrides.startDate : startDate,
       endDate: overrides.endDate !== undefined ? overrides.endDate : endDate,
     };
@@ -95,6 +95,11 @@ export const Dashboard: React.FC<DashboardProps> = ({ dashboardStats, user, user
   };
 
   useEffect(() => {
+    if (!user?.id || user.role === 'GUEST' || !hasValidStoredAuthToken()) {
+      setIsLoadingNcrs(false);
+      return;
+    }
+
     let active = true;
     setIsLoadingNcrs(true);
 
@@ -115,6 +120,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ dashboardStats, user, user
         }
       })
       .catch((err: any) => {
+        if (isAuthExpiredError(err)) return;
         console.warn("Could not load NCRs for dashboard:", err?.message || err);
         if (active) {
             setNcrList([]);
@@ -125,7 +131,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ dashboardStats, user, user
       });
 
     return () => { active = false; };
-  }, [filters]);
+  }, [filters, user?.id, user?.role]);
 
   const getNcrGmt7Ymd = (ncr: NCR): { year: number; month: number; day: number } | null => {
     const rawDate = typeof ncr.createdDate === 'string' ? ncr.createdDate.trim() : '';
@@ -246,6 +252,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ dashboardStats, user, user
   }, [filteredNcrList]);
 
   useEffect(() => {
+    if (!user?.id || user.role === 'GUEST' || !hasValidStoredAuthToken()) return;
     let active = true;
     fetchInspectionsProjects()
       .then((projs) => {
@@ -253,11 +260,14 @@ export const Dashboard: React.FC<DashboardProps> = ({ dashboardStats, user, user
           setProjectOptions(projs || []);
         }
       })
-      .catch((err) => console.error("Failed to load dashboard projects filtering options", err));
+      .catch((err) => {
+        if (isAuthExpiredError(err)) return;
+        console.error("Failed to load dashboard projects filtering options", err);
+      });
     return () => {
       active = false;
     };
-  }, []);
+  }, [user?.id, user?.role]);
 
   const workshopLabels = useMemo(() => {
     const map: Record<string, string> = {};

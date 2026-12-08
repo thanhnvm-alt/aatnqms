@@ -1,14 +1,26 @@
 
 import React, { useState, useMemo, useRef, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { useInspectionContext } from '../src/context/InspectionContext';
 import { Inspection, InspectionStatus, CheckStatus, Workshop, ModuleId, User, hasPermission, ApprovalStageFilter } from '../types';
-import { exportInspections, deleteInspection, importInspectionsFile, fetchInspectionById } from '../services/apiService';
+import {
+  exportInspections,
+  deleteInspection,
+  importInspectionsFile,
+  fetchInspectionById,
+  fetchInspectionsDates,
+  fetchInspectionsProjects,
+  fetchInspections,
+  fetchInspectionsFilterOptions,
+  InspectionFilterOptionsResponse,
+} from '../services/apiService';
+import { encodeFilterArrayParam } from '../src/utils/filterParams';
 import { ProxyImage } from '../src/components/ProxyImage';
 import { getProxyImageUrl } from '../src/utils';
 import { formatDisplayDate, getGmt7DayBounds, getGmt7MonthBounds, getImplementationDate } from '../lib/utils';
 import { DateRangePicker } from './DateRangePicker';
 import { SearchableSelect } from './SearchableSelect';
-import { Combobox } from '../src/components/qms';
+import { Combobox, ConfirmDialog } from '../src/components/qms';
 import { 
   Search, RefreshCw, FolderOpen, Clock, Upload,
   Loader2, X, ChevronDown, ChevronRight, ChevronLeft, Maximize2,
@@ -19,7 +31,6 @@ import {
   CalendarDays, ArrowRight, Check, FileText, Download, Trash2, Edit, Eye, FileSpreadsheet
 } from 'lucide-react';
 
-import { fetchInspectionsDates, fetchInspectionsProjects, fetchInspections } from '../services/apiService';
 import { LinkedBookingsBadgeBar } from './LinkedBookingsBadgeBar';
 import { TraceabilityPanel } from './TraceabilityPanel';
 
@@ -308,16 +319,35 @@ export const InspectionList: React.FC<InspectionListProps> = ({
 
 
 
-  const handleBulkDelete = async () => {
-    if (!confirm(`Bạn có chắc chắn muốn xóa ${selectedIds.size} phiếu đã chọn?`)) return;
+  const [confirmBulkDeleteOpen, setConfirmBulkDeleteOpen] = useState(false);
+  const [isBulkDeleting, setIsBulkDeleting] = useState(false);
+
+  const handleBulkDelete = () => {
+    if (selectedIds.size === 0) return;
+    setConfirmBulkDeleteOpen(true);
+  };
+
+  const executeBulkDelete = async () => {
+    setIsBulkDeleting(true);
     try {
+      const count = selectedIds.size;
       await Promise.all(Array.from(selectedIds).map(id => deleteInspection(id)));
       setSelectedIds(new Set());
+      setConfirmBulkDeleteOpen(false);
       if (onRefresh) onRefresh();
-      alert('Đã xóa thành công các phiếu đã chọn.');
+      loadDates(getFilterArgs());
+      setExportFeedback({
+        type: 'success',
+        message: `Đã chuyển ${count} phiếu kiểm tra vào Thùng rác.`,
+      });
     } catch (error) {
       console.error('Bulk delete failed:', error);
-      alert('Lỗi khi xóa hàng loạt: ' + (error instanceof Error ? error.message : 'Unknown error'));
+      setExportFeedback({
+        type: 'error',
+        message: 'Lỗi khi xóa hàng loạt: ' + (error instanceof Error ? error.message : 'Không xác định'),
+      });
+    } finally {
+      setIsBulkDeleting(false);
     }
   };
 
@@ -330,19 +360,70 @@ export const InspectionList: React.FC<InspectionListProps> = ({
   const [approvalStage, setApprovalStage] = useState<ApprovalStageFilter>('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
+  const [serverFilterOptions, setServerFilterOptions] = useState<InspectionFilterOptionsResponse | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetchInspectionsFilterOptions()
+      .then((res) => {
+        if (active && res) setServerFilterOptions(res);
+      })
+      .catch((err) => {
+        console.warn('Could not preload inspection filter options:', err);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isFilterOpen) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsFilterOpen(false);
+      }
+    };
+    document.addEventListener('keydown', handleEsc);
+    return () => document.removeEventListener('keydown', handleEsc);
+  }, [isFilterOpen]);
 
   const handleSelectApprovalStage = (next: ApprovalStageFilter) => {
     setApprovalStage(next);
     if (next) {
-      if (!selectedDateDesktop && !selectedMonthDesktop) {
+      if (!selectedDateDesktop && !selectedMonthDesktop && !startDate && !endDate) {
         setSelectedDateDesktop('ALL');
-      }
-      if (selectedProjectDesktop === null) {
-        setSelectedProjectDesktop('ALL');
       }
     }
   };
-  
+
+  const handleDateRangeFilterChange = (nextStart: string, nextEnd: string) => {
+    setStartDate(nextStart);
+    setEndDate(nextEnd);
+    // Chọn khoảng ngày: gỡ ghim tháng/ngày cụ thể ở Cột 1 để tự lọc Cột 1 và mở sẵn danh sách Dự án ở Cột 2
+    setSelectedDateDesktop(null);
+    setSelectedMonthDesktop(null);
+    setSelectedItemDesktop(null);
+  };
+
+  const hasFilterCriteriaForCol2 = Boolean(
+    searchTerm.trim() ||
+    startDate ||
+    endDate ||
+    approvalStage ||
+    filterQC.length > 0 ||
+    filterWorkshop.length > 0 ||
+    filterProject.length > 0 ||
+    filterStage.length > 0 ||
+    filterStatus.length > 0 ||
+    filterType.length > 0
+  );
+
+  const canShowCol2Projects = Boolean(
+    selectedDateDesktop !== null ||
+    selectedMonthDesktop !== null ||
+    hasFilterCriteriaForCol2
+  );
+
   useEffect(() => {
     if (onFilterChange) {
       let finalStartDate = startDate;
@@ -355,96 +436,214 @@ export const InspectionList: React.FC<InspectionListProps> = ({
         finalEndDate = `${year}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
       }
 
-      let finalProject = filterProject.join(',');
-      if (selectedProjectDesktop === 'ALL') {
-        finalProject = filterProject.join(',');
-      } else if (selectedProjectDesktop) {
-        finalProject = selectedProjectDesktop;
+      let finalProject = encodeFilterArrayParam(filterProject);
+      if (selectedProjectDesktop === 'ALL' || canShowCol2Projects) {
+        if (selectedProjectDesktop && selectedProjectDesktop !== 'ALL') {
+          finalProject = selectedProjectDesktop;
+        }
       } else {
         finalProject = '__NONE__';
       }
 
       onFilterChange({
-        status: filterStatus.join(','),
+        status: encodeFilterArrayParam(filterStatus),
         approvalStage,
         search: searchTerm,
-        qc: filterQC.join(','),
-        workshop: filterWorkshop.join(','),
+        qc: encodeFilterArrayParam(filterQC),
+        workshop: encodeFilterArrayParam(filterWorkshop),
         project: finalProject,
-        type: filterType.join(','),
-        stage: filterStage.join(','),
+        type: encodeFilterArrayParam(filterType),
+        stage: encodeFilterArrayParam(filterStage),
         startDate: finalStartDate,
         endDate: finalEndDate
       });
     }
-  }, [filterStatus, approvalStage, searchTerm, filterQC, filterWorkshop, filterProject, filterType, filterStage, startDate, endDate, selectedMonthDesktop, selectedDateDesktop, selectedProjectDesktop]);
+  }, [filterStatus, approvalStage, searchTerm, filterQC, filterWorkshop, filterProject, filterType, filterStage, startDate, endDate, selectedMonthDesktop, selectedDateDesktop, selectedProjectDesktop, canShowCol2Projects]);
 
   const workshopLabels = useMemo(() => {
     const map: Record<string, string> = {};
-    workshops.forEach(w => {
-      map[w.code] = `${w.name} (${w.code})`;
+    (serverFilterOptions?.workshops || []).forEach(w => {
+      if (w.value && w.label) map[w.value] = w.label;
     });
-    map['VẬT TƯ'] = 'Vật Tư (VẬT TƯ)';
+    workshops.forEach(w => {
+      if (w.code) map[w.code] = `${w.name} (${w.code})`;
+    });
+    map['VẬT TƯ'] = 'Vật Tư (IQC)';
     map['GCN'] = 'GCN (Gia Công Ngoài)';
     map['SQC_TP'] = 'SQC - Thành Phẩm';
     map['LẮP ĐẶT'] = 'Lắp Đặt (SITE)';
     return map;
-  }, [workshops]);
+  }, [workshops, serverFilterOptions]);
+
+  const projectLabels = useMemo(() => {
+    const map: Record<string, string> = {};
+    (serverFilterOptions?.projects || []).forEach(p => {
+      if (p.ma_ct) {
+        map[p.ma_ct] = p.ten_ct ? `${p.ten_ct} (${p.ma_ct})` : p.ma_ct;
+      }
+    });
+    (projects || []).forEach((p: any) => {
+      if (p.ma_ct && !map[p.ma_ct]) {
+        map[p.ma_ct] = p.ten_ct ? `${p.ten_ct} (${p.ma_ct})` : p.ma_ct;
+      }
+    });
+    return map;
+  }, [serverFilterOptions, projects]);
+
+  const statusLabels = useMemo<Record<string, string>>(() => ({
+    [InspectionStatus.DRAFT]: 'Nháp (DRAFT)',
+    [InspectionStatus.PENDING]: 'Chờ duyệt L1 (PENDING)',
+    [InspectionStatus.SUBMITTED]: 'Đã gửi duyệt (SUBMITTED)',
+    [InspectionStatus.VERIFIED]: 'Chờ duyệt L2 (VERIFIED)',
+    [InspectionStatus.APPROVED]: 'Đã duyệt (APPROVED)',
+    [InspectionStatus.LOCKED]: 'Đã khóa ISO (LOCKED)',
+    [InspectionStatus.COMPLETED]: 'Hoàn thành (COMPLETED)',
+    [InspectionStatus.REJECTED]: 'Từ chối (REJECTED)',
+    [InspectionStatus.FLAGGED]: 'Cảnh báo / Lỗi (FLAGGED)',
+  }), []);
+
+  const typeLabels = useMemo<Record<string, string>>(() => ({
+    'IQC': 'IQC - Kiểm tra đầu vào',
+    'PQC': 'PQC - Kiểm tra sản xuất',
+    'FQC': 'FQC - Kiểm tra thành phẩm',
+    'FSR': 'FSR - Mẫu đầu tiên',
+    'STEP': 'STEP - Bước màu / Vecni',
+    'SPR': 'SPR - Kiểm mẫu chuẩn',
+    'SQC_MAT': 'SQC-VT - Vật tư gia công ngoài',
+    'SQC_VT': 'SQC-VT - Vật tư gia công ngoài',
+    'SQC_BTP': 'SQC-BTP - Bán thành phẩm GCN',
+    'SQC_TP': 'SQC-TP - Thành phẩm GCN',
+    'SITE': 'SITE - Nghiệm thu lắp đặt',
+    'SQC': 'SQC - Gia công ngoài (cũ)',
+  }), []);
 
   const filterOptions = useMemo(() => {
       const showAllInspectors = user?.role === 'ADMIN' || user?.role === 'MANAGER' || hasPermission(user, [], 'LIST', 'VIEW_ALL');
-      
-      let allPotentialInspectors: string[] = [];
+
+      const inspectorDedupe = new Map<string, string>();
+      const pushInspector = (rawName?: string | null) => {
+        const clean = String(rawName || '').trim();
+        if (!clean) return;
+        const key = clean.toLowerCase();
+        if (!inspectorDedupe.has(key)) inspectorDedupe.set(key, clean);
+      };
+
       if (showAllInspectors) {
-          // Sort users: QC/QA/ADMIN/MANAGER first
-          const sortedUsers = [...(users || [])].sort((a, b) => {
-              const roles = ['QC', 'QA', 'ADMIN', 'MANAGER'];
-              const idxA = roles.indexOf(a.role as string);
-              const idxB = roles.indexOf(b.role as string);
-              if (idxA === -1 && idxB === -1) return a.name.localeCompare(b.name);
-              if (idxA === -1) return 1;
-              if (idxB === -1) return -1;
-              return idxA - idxB;
-          });
-          allPotentialInspectors = sortedUsers.map(u => u.name);
+        (serverFilterOptions?.inspectors || []).forEach(item => pushInspector(item.value));
+        const sortedUsers = [...(users || [])].sort((a, b) => {
+          const roles = ['QC', 'QA', 'ADMIN', 'MANAGER'];
+          const idxA = roles.indexOf(a.role as string);
+          const idxB = roles.indexOf(b.role as string);
+          if (idxA === -1 && idxB === -1) return a.name.localeCompare(b.name, 'vi');
+          if (idxA === -1) return 1;
+          if (idxB === -1) return -1;
+          return idxA - idxB;
+        });
+        sortedUsers.forEach(u => pushInspector(u.name));
+        inspections.forEach(i => pushInspector(i.inspectorName || i.created_by));
       } else if (user?.role === 'QC') {
-          allPotentialInspectors = [user.name];
+        pushInspector(user.name);
       } else {
-          // Fallback to everyone if restricted but not QC
-          allPotentialInspectors = users?.map(u => u.name) || [];
+        (users || []).forEach(u => pushInspector(u.name));
+        (serverFilterOptions?.inspectors || []).forEach(item => pushInspector(item.value));
       }
 
-      // Also include people who have actually performed inspections in the current list
-      const actualInspectors = inspections.map(i => i.inspectorName).filter((n): n is string => !!n);
-      const workshopStages = workshops.flatMap(w => w.stages || []);
-      const actualStages = inspections.map(i => i.stage || i.inspectionStage).filter((s): s is string => !!s);
-      const allStages = Array.from(new Set([...workshopStages, ...actualStages])).sort();
-      
+      const stageDedupe = new Map<string, string>();
+      const pushStage = (rawStage?: string | null) => {
+        const clean = String(rawStage || '').trim();
+        if (!clean) return;
+        const key = clean.toLowerCase();
+        if (!stageDedupe.has(key)) stageDedupe.set(key, clean);
+      };
+      // Ưu tiên chuỗi chính xác từ DB trước để khớp tuyệt đối 100%, sau đó gộp thêm cấu hình xưởng
+      (serverFilterOptions?.stages || []).forEach(pushStage);
+      workshops.flatMap(w => w.stages || []).forEach(pushStage);
+      inspections.forEach(i => pushStage(i.stage || i.inspectionStage));
+      const allStages = Array.from(stageDedupe.values()).sort((a, b) => a.localeCompare(b, 'vi', { numeric: true }));
+
+      const wsDedupe = new Map<string, string>();
+      const pushWorkshop = (rawWs?: string | null) => {
+        const clean = String(rawWs || '').trim();
+        if (!clean) return;
+        const key = clean.toLowerCase();
+        if (!wsDedupe.has(key)) wsDedupe.set(key, clean);
+      };
+      (serverFilterOptions?.workshops || []).forEach(w => pushWorkshop(w.value));
+      workshops.forEach(w => pushWorkshop(w.code));
+      ['VẬT TƯ', 'GCN', 'LẮP ĐẶT'].forEach(pushWorkshop);
+
+      const projDedupe = new Map<string, string>();
+      const pushProject = (rawCode?: string | null) => {
+        String(rawCode || '')
+          .split(',')
+          .map(s => s.trim())
+          .filter(Boolean)
+          .forEach(tok => {
+            const key = tok.toUpperCase();
+            if (!projDedupe.has(key)) projDedupe.set(key, tok);
+          });
+      };
+      (serverFilterOptions?.projects || []).forEach(p => pushProject(p.ma_ct));
+      projects.forEach((p: any) => pushProject(p.ma_ct));
+      inspections.forEach(i => pushProject(i.ma_ct));
+
+      // Gộp loại phiếu: tránh hiển thị trùng SQC_MAT và SQC_VT vì backend tự đối chiếu cả hai mã
+      const baseTypes = Object.keys(MODULE_CONFIG).filter(k => k !== 'SQC_VT');
+      const dbTypes = (serverFilterOptions?.types || []).filter(t => t !== 'SQC_VT');
+      const allTypes = Array.from(new Set([...baseTypes, ...dbTypes]));
+
+      const baseStatuses = [
+        InspectionStatus.DRAFT,
+        InspectionStatus.PENDING,
+        InspectionStatus.VERIFIED,
+        InspectionStatus.APPROVED,
+        InspectionStatus.LOCKED,
+        InspectionStatus.REJECTED,
+        InspectionStatus.FLAGGED,
+      ];
+      const extraStatuses = (serverFilterOptions?.statuses || [])
+        .map(s => s.toUpperCase())
+        .filter(s => s && s !== 'DELETED' && !baseStatuses.includes(s as any));
+
       return {
-          inspectors: Array.from(new Set([...allPotentialInspectors, ...actualInspectors])),
-          workshops: Array.from(new Set([
-              ...workshops.map(w => w.code),
-              'VẬT TƯ', 'GCN', 'LẮP ĐẶT'
-          ])),
-          projects: Array.from(new Set([
-              ...projects.flatMap(p => String(p.ma_ct || '').split(',').map(s => s.trim()).filter(Boolean)),
-              ...inspections.flatMap(i => String(i.ma_ct || '').split(',').map(s => s.trim()).filter(Boolean))
-          ])).sort(),
-          types: Object.keys(MODULE_CONFIG),
-          statuses: [
-            InspectionStatus.DRAFT,
-            InspectionStatus.PENDING,
-            InspectionStatus.VERIFIED,
-            InspectionStatus.APPROVED,
-            InspectionStatus.LOCKED,
-            InspectionStatus.REJECTED,
-            InspectionStatus.FLAGGED,
-          ],
+          inspectors: Array.from(inspectorDedupe.values()).sort((a, b) => a.localeCompare(b, 'vi')),
+          workshops: Array.from(wsDedupe.values()),
+          projects: Array.from(projDedupe.values()).sort((a, b) => a.localeCompare(b, 'vi')),
+          types: allTypes,
+          statuses: [...baseStatuses, ...extraStatuses],
           stages: allStages
       };
-  }, [user, users, workshops, projects, inspections]);
+  }, [user, users, workshops, projects, inspections, serverFilterOptions]);
 
-  const isFilterActive = filterQC.length > 0 || filterWorkshop.length > 0 || filterProject.length > 0 || filterStage.length > 0 || filterStatus.length > 0 || filterType.length > 0 || approvalStage !== '' || startDate !== '' || endDate !== '';
+  const activeFilterCount =
+    (approvalStage ? 1 : 0) +
+    filterType.length +
+    filterStatus.length +
+    filterQC.length +
+    filterWorkshop.length +
+    filterStage.length +
+    filterProject.length +
+    (startDate || endDate ? 1 : 0);
+
+  const isFilterActive = activeFilterCount > 0;
+
+  const resetAllFilters = () => {
+    setFilterType([]);
+    setFilterQC([]);
+    setFilterWorkshop([]);
+    setFilterProject([]);
+    setFilterStage([]);
+    setFilterStatus([]);
+    setApprovalStage('');
+    setSearchTerm('');
+    setSearchInput('');
+    setStartDate('');
+    setEndDate('');
+    setSelectedDateDesktop(null);
+    setSelectedMonthDesktop(null);
+    setSelectedProjectDesktop(null);
+    setSelectedItemDesktop(null);
+  };
 
   const handleExport = async (format: 'csv' | 'xlsx' = 'csv') => {
     if (exportingFormat) return;
@@ -453,13 +652,13 @@ export const InspectionList: React.FC<InspectionListProps> = ({
     const startedAt = Date.now();
     try {
       const filters = {
-        qc: filterQC.join(','),
-        workshop: filterWorkshop.join(','),
-        project: filterProject.join(','),
-        stage: filterStage.join(','),
-        status: filterStatus.join(','),
+        qc: encodeFilterArrayParam(filterQC),
+        workshop: encodeFilterArrayParam(filterWorkshop),
+        project: encodeFilterArrayParam(filterProject),
+        stage: encodeFilterArrayParam(filterStage),
+        status: encodeFilterArrayParam(filterStatus),
         ...(approvalStage ? { approvalStage } : {}),
-        type: filterType.join(','),
+        type: encodeFilterArrayParam(filterType),
         search: searchTerm,
         startDate,
         endDate
@@ -496,12 +695,18 @@ export const InspectionList: React.FC<InspectionListProps> = ({
     setIsImporting(true);
     try {
       const result = await importInspectionsFile(file);
-      alert(`Nhập thành công ${result.count} phiếu kiểm tra`);
+      setExportFeedback({
+        type: 'success',
+        message: `Nhập thành công ${result.count} phiếu kiểm tra.`,
+      });
       if (onRefresh) onRefresh();
       if (onPageChange && page !== 1) onPageChange(1);
-    } catch (error) {
+    } catch (error: any) {
       console.error('Import failed:', error);
-      alert('Lỗi khi nhập file Excel');
+      setExportFeedback({
+        type: 'error',
+        message: error?.message || 'Lỗi khi nhập file Excel.',
+      });
     } finally {
       setIsImporting(false);
       if (e.target) e.target.value = '';
@@ -574,16 +779,16 @@ export const InspectionList: React.FC<InspectionListProps> = ({
   }, [sortedDatesList, selectedMonthDesktop, selectedDateDesktop]);
 
   
-  // Local Filter argument builder
+  // Local Filter argument builder (comma-safe encoding)
   const getFilterArgs = () => {
      const args: Record<string, string> = {};
-     if (filterQC.length > 0) args.qc = filterQC.join(',');
-     if (filterWorkshop.length > 0) args.workshop = filterWorkshop.join(',');
-     if (filterStatus.length > 0) args.status = filterStatus.join(',');
+     if (filterQC.length > 0) args.qc = encodeFilterArrayParam(filterQC);
+     if (filterWorkshop.length > 0) args.workshop = encodeFilterArrayParam(filterWorkshop);
+     if (filterStatus.length > 0) args.status = encodeFilterArrayParam(filterStatus);
      if (approvalStage) args.approvalStage = approvalStage;
-     if (filterType.length > 0) args.type = filterType.join(',');
-     if (filterStage.length > 0) args.stage = filterStage.join(',');
-     if (filterProject.length > 0) args.project = filterProject.join(',');
+     if (filterType.length > 0) args.type = encodeFilterArrayParam(filterType);
+     if (filterStage.length > 0) args.stage = encodeFilterArrayParam(filterStage);
+     if (filterProject.length > 0) args.project = encodeFilterArrayParam(filterProject);
      if (startDate) args.startDate = startDate;
      if (endDate) args.endDate = endDate;
      if (searchTerm) args.search = searchTerm;
@@ -643,17 +848,29 @@ export const InspectionList: React.FC<InspectionListProps> = ({
     return { tree, noDateDates };
   }, [dates]);
 
-  // 2. Fetch projects only when Col 1 time selection (ALL / Month / Date) or search/date-range/approval filter is active
+  // Auto-expand filtered date tree when a date range or filter narrows results
   useEffect(() => {
-    if (!searchTerm && !selectedDateDesktop && !selectedMonthDesktop && !startDate && !endDate && !approvalStage) {
+    if (!startDate && !endDate && !isFilterActive) return;
+    if (nestedDatesTree.tree.length === 0) return;
+    const yearsToExpand = nestedDatesTree.tree.map(t => t.year);
+    setExpandedYears(prev => new Set([...Array.from(prev), ...yearsToExpand]));
+    if (nestedDatesTree.tree.length === 1 && nestedDatesTree.tree[0].months.length <= 3) {
+      const mKeys = nestedDatesTree.tree[0].months.map(m => `${nestedDatesTree.tree[0].year}-${m.month}`);
+      setExpandedMonths(prev => new Set([...Array.from(prev), ...mKeys]));
+    }
+  }, [startDate, endDate, isFilterActive, nestedDatesTree]);
+
+  // 2. Fetch projects when Col 1 time selection OR Date Range / Approval / Search / Attribute filters are active
+  useEffect(() => {
+    if (!canShowCol2Projects) {
       setProjects([]);
       return;
     }
 
     loadProjects(getFilterArgs(), selectedDateDesktop, selectedMonthDesktop);
-  }, [selectedDateDesktop, selectedMonthDesktop, filterQC, filterWorkshop, filterStatus, approvalStage, filterType, filterStage, filterProject, startDate, endDate, searchTerm]);
+  }, [canShowCol2Projects, selectedDateDesktop, selectedMonthDesktop, filterQC, filterWorkshop, filterStatus, approvalStage, filterType, filterStage, filterProject, startDate, endDate, searchTerm]);
 
-  // 3. Trigger Item load strictly when Project is selected in Col 2 OR when searching (Global Search Mode)
+  // 3. Trigger Item load when Project is selected in Col 2 OR when searching OR when specific project/criteria is active
   useEffect(() => {
       setSelectedItemDesktop(null);
 
@@ -684,7 +901,7 @@ export const InspectionList: React.FC<InspectionListProps> = ({
         args.unixEnd = String(bounds.unixEnd);
       }
 
-      const fetchLimit = selectedDateDesktop === 'ALL' && selectedProjectDesktop === 'ALL' && !searchTerm.trim() ? 1000 : 5000;
+      const fetchLimit = (selectedDateDesktop === 'ALL' || selectedDateDesktop === null) && selectedProjectDesktop === 'ALL' && !searchTerm.trim() ? 1000 : 5000;
 
       fetchInspections(args, 1, fetchLimit).then(res => {
           if (isActive) {
@@ -704,6 +921,16 @@ export const InspectionList: React.FC<InspectionListProps> = ({
   }, [selectedProjectDesktop, selectedDateDesktop, selectedMonthDesktop, filterQC, filterWorkshop, filterStatus, approvalStage, filterType, filterStage, filterProject, startDate, endDate, searchTerm]);
 
   const { desktopProjectsList, desktopItems } = useMemo(() => {
+      let projectsForCol2 = projects;
+      if (filterProject.length > 0) {
+          const allowedUpper = new Set(filterProject.map(p => p.trim().toUpperCase()));
+          projectsForCol2 = projects.filter(p => {
+              const code = String(p.ma_ct || '').trim().toUpperCase();
+              if (!code) return allowedUpper.has('__UNASSIGNED__');
+              return allowedUpper.has(code) || code.split(',').some(tok => allowedUpper.has(tok.trim()));
+          });
+      }
+
       let itemsForProject = lazyLoadedItems;
       
       if (selectedProjectDesktop !== null && selectedProjectDesktop !== 'ALL') {
@@ -719,8 +946,8 @@ export const InspectionList: React.FC<InspectionListProps> = ({
           }
       }
       
-      return { desktopProjectsList: projects, desktopItems: itemsForProject };
-  }, [selectedDateDesktop, selectedMonthDesktop, selectedProjectDesktop, projects, lazyLoadedItems]);
+      return { desktopProjectsList: projectsForCol2, desktopItems: itemsForProject };
+  }, [selectedDateDesktop, selectedMonthDesktop, selectedProjectDesktop, projects, lazyLoadedItems, filterProject]);
 
   const totalInspectionsCount = useMemo(() => {
     const sum = dates && dates.length > 0 ? dates.reduce((acc, d) => acc + (Number(d.count) || 0), 0) : 0;
@@ -801,26 +1028,64 @@ export const InspectionList: React.FC<InspectionListProps> = ({
                   )}
               </div>
               
-              <button 
-                onClick={() => {
-                  setIsFilterOpen(prev => !prev);
-                  setShowExportMenu(false);
-                }} 
-                className={`min-w-[44px] min-h-[44px] lg:min-w-[40px] lg:min-h-[40px] p-2.5 rounded-xl border transition-all active:scale-95 relative flex items-center justify-center ${isFilterOpen || isFilterActive ? 'bg-blue-600 text-white border-blue-600' : 'bg-white dark:bg-slate-900 text-slate-400 dark:text-slate-500 border-slate-200 dark:border-slate-700'}`}
-              >
-                <Filter className="w-5 h-5" />
-                {isFilterActive && <div className="absolute -top-1 -right-1 w-3 h-3 bg-red-500 rounded-full border-2 border-white" />}
-              </button>
+              <div className="relative">
+                <button 
+                  type="button"
+                  onClick={() => {
+                    setIsFilterOpen(prev => !prev);
+                    setShowExportMenu(false);
+                  }} 
+                  aria-label="Mở bộ lọc tìm kiếm"
+                  className={`min-w-[44px] min-h-[44px] lg:min-w-[40px] lg:min-h-[40px] px-2.5 py-2 rounded-xl border transition-all active:scale-95 relative flex items-center justify-center gap-1.5 ${isFilterOpen || isFilterActive ? 'bg-blue-600 text-white border-blue-600 shadow-sm' : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'}`}
+                >
+                  <Filter className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline text-xs font-semibold">Lọc</span>
+                  {activeFilterCount > 0 && (
+                    <span className="px-1.5 py-0.5 min-w-[18px] text-center rounded-full text-[10px] font-mono tabular-nums font-bold bg-white text-blue-600">
+                      {activeFilterCount}
+                    </span>
+                  )}
+                </button>
 
-              {isFilterOpen && (
-                  <div className="absolute top-16 right-3 sm:right-4 w-[calc(100vw-1.5rem)] max-w-[320px] sm:w-[280px] bg-white dark:bg-slate-900 rounded-2xl p-3 border border-slate-200 dark:border-slate-700 shadow-2xl z-[120] animate-in fade-in slide-in-from-top-2 max-h-[75dvh] overflow-y-auto scrollbar-thin">
-                      <div className="flex justify-between items-center mb-2 px-1">
-                        <span className="font-black text-black dark:text-white uppercase text-xs lg:text-[10px] tracking-wider">Bộ lọc tìm kiếm</span>
-                        <button onClick={() => setIsFilterOpen(false)} className="min-w-[44px] min-h-[44px] lg:min-w-[32px] lg:min-h-[32px] p-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition-colors text-slate-400 dark:text-slate-500 flex items-center justify-center"><X className="w-4 h-4" /></button>
+                {isFilterOpen && (
+                  <>
+                    <div className="fixed inset-0 z-[115]" onClick={() => setIsFilterOpen(false)} />
+                    <div
+                      role="dialog"
+                      aria-modal="false"
+                      aria-label="Bộ lọc tìm kiếm"
+                      onClick={(e) => e.stopPropagation()}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      className="absolute right-0 top-full mt-2 w-[calc(100vw-2rem)] sm:w-[580px] md:w-[640px] max-h-[75dvh] bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl z-[120] flex flex-col overflow-hidden animate-in fade-in slide-in-from-top-2 duration-150"
+                    >
+                      {/* Header cố định */}
+                      <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-2 sm:py-2.5 border-b border-slate-100 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/40">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Filter className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                          <span className="font-bold text-slate-900 dark:text-white uppercase text-xs tracking-wide truncate">
+                            Bộ lọc tìm kiếm
+                          </span>
+                          {activeFilterCount > 0 && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-mono tabular-nums font-bold bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300 shrink-0">
+                              {activeFilterCount} đang bật
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setIsFilterOpen(false)}
+                          aria-label="Đóng bộ lọc"
+                          className="min-w-[44px] min-h-[44px] sm:min-w-[36px] sm:min-h-[36px] -my-1.5 sm:-my-0.5 -mr-1.5 hover:bg-slate-200/70 dark:hover:bg-slate-700 rounded-xl transition-colors text-slate-500 dark:text-slate-400 flex items-center justify-center shrink-0"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
                       </div>
-                      <div className="space-y-2 pb-1">
-                          <div>
-                            <label className="text-[10px] font-black text-slate-500 dark:text-slate-400 uppercase tracking-wider block mb-1 px-1">
+
+                      {/* Body cuộn dọc mượt, không cuộn ngang */}
+                      <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-3.5 sm:p-5 scrollbar-thin">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-3.5">
+                          <div className="space-y-1">
+                            <label className="text-[10px] font-black text-slate-700 dark:text-slate-200 uppercase tracking-wider block pl-1">
                               CHỜ PHÊ DUYỆT
                             </label>
                             <Combobox<Exclude<ApprovalStageFilter, ''>>
@@ -836,57 +1101,92 @@ export const InspectionList: React.FC<InspectionListProps> = ({
                               ]}
                             />
                           </div>
-                          <SearchableSelect 
-                            label="LOẠI PHIẾU" 
-                            values={filterType} 
-                            options={filterOptions.types} 
-                            onChange={vals => setFilterType(vals)} 
-                            optionLabels={Object.fromEntries(Object.entries(MODULE_CONFIG).map(([k, v]) => [k, v.label]))}
-                          />
-                          <SearchableSelect 
-                            label="TRẠNG THÁI" 
-                            values={filterStatus} 
-                            options={filterOptions.statuses} 
-                            onChange={vals => setFilterStatus(vals)} 
-                          />
-                          <SearchableSelect 
-                            label="QC KIỂM TRA" 
-                            values={filterQC} 
-                            options={filterOptions.inspectors} 
-                            onChange={vals => setFilterQC(vals)} 
-                          />
-                          <SearchableSelect 
-                            label="XƯỞNG SẢN XUẤT" 
-                            values={filterWorkshop} 
-                            options={filterOptions.workshops} 
-                            onChange={vals => setFilterWorkshop(vals)} 
-                            optionLabels={workshopLabels}
-                          />
-                          <SearchableSelect 
-                            label="CÔNG ĐOẠN KIỂM TRA" 
-                            values={filterStage} 
-                            options={filterOptions.stages} 
-                            onChange={vals => setFilterStage(vals)} 
-                          />
-                          <SearchableSelect 
-                            label="MÃ DỰ ÁN" 
-                            values={filterProject} 
-                            options={filterOptions.projects} 
-                            onChange={vals => setFilterProject(vals)} 
-                          />
-                          <DateRangePicker 
+
+                          <DateRangePicker
                             label="KHOẢNG NGÀY"
                             startDate={startDate}
                             endDate={endDate}
-                            onStartDateChange={setStartDate}
-                            onEndDateChange={setEndDate}
+                            onStartDateChange={(d) => handleDateRangeFilterChange(d, endDate)}
+                            onEndDateChange={(d) => handleDateRangeFilterChange(startDate, d)}
+                            onRangeChange={handleDateRangeFilterChange}
                           />
-                          <div className="pt-1.5">
-                             <button onClick={() => { setFilterType([]); setFilterQC([]); setFilterWorkshop([]); setFilterProject([]); setFilterStage([]); setFilterStatus([]); setApprovalStage(''); setSearchTerm(''); setSearchInput(''); setStartDate(''); setEndDate(''); setIsFilterOpen(false); }} className="w-full min-h-[44px] lg:min-h-[38px] py-2 bg-slate-100 dark:bg-slate-800 text-black dark:text-white rounded-xl text-xs lg:text-[10px] font-black uppercase hover:bg-slate-200 transition-all border border-slate-200 dark:border-slate-700 tracking-tighter">XÓA BỘ LỌC</button>
-                          </div>
+
+                          <SearchableSelect
+                            label="LOẠI PHIẾU"
+                            values={filterType}
+                            options={filterOptions.types}
+                            onChange={vals => setFilterType(vals)}
+                            optionLabels={typeLabels}
+                          />
+
+                          <SearchableSelect
+                            label="TRẠNG THÁI"
+                            values={filterStatus}
+                            options={filterOptions.statuses}
+                            onChange={vals => setFilterStatus(vals)}
+                            optionLabels={statusLabels}
+                          />
+
+                          <SearchableSelect
+                            label="CÔNG ĐOẠN KIỂM TRA"
+                            values={filterStage}
+                            options={filterOptions.stages}
+                            onChange={vals => setFilterStage(vals)}
+                          />
+
+                          <SearchableSelect
+                            label="XƯỞNG SẢN XUẤT"
+                            values={filterWorkshop}
+                            options={filterOptions.workshops}
+                            onChange={vals => setFilterWorkshop(vals)}
+                            optionLabels={workshopLabels}
+                          />
+
+                          <SearchableSelect
+                            label="QC KIỂM TRA"
+                            values={filterQC}
+                            options={filterOptions.inspectors}
+                            onChange={vals => setFilterQC(vals)}
+                          />
+
+                          <SearchableSelect
+                            label="MÃ DỰ ÁN"
+                            values={filterProject}
+                            options={filterOptions.projects}
+                            onChange={vals => setFilterProject(vals)}
+                            optionLabels={projectLabels}
+                          />
+                        </div>
                       </div>
-                  </div>
-              )}
+
+                      {/* Footer cố định */}
+                      <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-2 sm:py-2.5 border-t border-slate-100 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/40">
+                        <button
+                          type="button"
+                          disabled={!isFilterActive && !searchTerm}
+                          onClick={resetAllFilters}
+                          className="min-h-[44px] sm:min-h-[36px] px-3.5 py-2 sm:py-1.5 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-red-50 hover:text-red-600 hover:border-red-200 dark:hover:bg-red-950/30 transition-colors disabled:opacity-40 disabled:pointer-events-none flex items-center gap-1.5"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Xóa bộ lọc</span>
+                        </button>
+                        <div className="flex items-center gap-2.5">
+                          <span className="hidden sm:inline text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                            Cập nhật trực tiếp ({totalInspectionsCount.toLocaleString('vi-VN')} phiếu)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setIsFilterOpen(false)}
+                            className="min-h-[44px] sm:min-h-[36px] px-4 py-2 sm:py-1.5 rounded-xl text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 transition-colors shadow-sm"
+                          >
+                            Đóng
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
 
               <div className="flex items-center gap-1.5">
                 {hasPermission(user, [], 'LIST', 'IMPORT') && (
@@ -1003,6 +1303,97 @@ export const InspectionList: React.FC<InspectionListProps> = ({
               ) : null}
             </div>
           )}
+          {isFilterActive && (
+            <div className="max-w-7xl mx-auto mt-2 flex flex-wrap items-center gap-1.5">
+              {approvalStage && (
+                <button
+                  type="button"
+                  onClick={() => setApprovalStage('')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 hover:bg-blue-100 transition-colors"
+                >
+                  <span>Duyệt: {approvalStage === 'WAIT_MINE' ? 'Chờ tôi duyệt' : approvalStage === 'WAIT_L1' ? 'Chờ L1' : 'Chờ L2'}</span>
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+              {(startDate || endDate) && (
+                <button
+                  type="button"
+                  onClick={() => handleDateRangeFilterChange('', '')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 hover:bg-blue-100 transition-colors font-mono tabular-nums"
+                >
+                  <span>Ngày: {startDate || '...'} → {endDate || '...'}</span>
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+              {filterType.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setFilterType([])}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-200 transition-colors"
+                >
+                  <span>Loại: {filterType.join(', ')}</span>
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+              {filterStatus.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setFilterStatus([])}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-200 transition-colors"
+                >
+                  <span>Trạng thái: {filterStatus.length === 1 ? (statusLabels[filterStatus[0]] || filterStatus[0]) : `${filterStatus.length} mục`}</span>
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+              {filterStage.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setFilterStage([])}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-cyan-50 dark:bg-cyan-950/50 text-cyan-700 dark:text-cyan-300 border border-cyan-200 dark:border-cyan-800 hover:bg-cyan-100 transition-colors max-w-[260px]"
+                >
+                  <span className="truncate">Công đoạn: {filterStage.length === 1 ? filterStage[0] : `${filterStage.length} mục`}</span>
+                  <X className="w-3 h-3 shrink-0" />
+                </button>
+              )}
+              {filterWorkshop.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setFilterWorkshop([])}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-200 transition-colors"
+                >
+                  <span>Xưởng: {filterWorkshop.length === 1 ? (workshopLabels[filterWorkshop[0]] || filterWorkshop[0]) : `${filterWorkshop.length} xưởng`}</span>
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+              {filterQC.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setFilterQC([])}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-200 transition-colors"
+                >
+                  <span>QC: {filterQC.length === 1 ? filterQC[0] : `${filterQC.length} người`}</span>
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+              {filterProject.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setFilterProject([])}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-200 transition-colors"
+                >
+                  <span>Dự án: {filterProject.length === 1 ? filterProject[0] : `${filterProject.length} dự án`}</span>
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={resetAllFilters}
+                className="px-2 py-1 text-[11px] font-bold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-full transition-colors"
+              >
+                Xóa tất cả
+              </button>
+            </div>
+          )}
       </div>
 
       {/* CONTENT AREA */}
@@ -1013,7 +1404,7 @@ export const InspectionList: React.FC<InspectionListProps> = ({
             <div className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-sm flex items-center shrink-0 z-10">
                 <div className="flex bg-slate-200 dark:bg-slate-700/60 rounded-xl p-1 w-full relative transition-all gap-1">
                     <button onClick={() => setMobileViewStep(1)} className={`flex-1 min-h-[44px] py-2 text-xs font-bold rounded-lg transition-colors ${mobileViewStep === 1 ? 'bg-white dark:bg-slate-900 text-blue-700 shadow-sm' : 'text-slate-500 dark:text-slate-400'}`}>Ngày Tháng</button>
-                    {(selectedDateDesktop !== null || selectedMonthDesktop !== null || !!searchTerm) && (
+                    {canShowCol2Projects && (
                         <button onClick={() => setMobileViewStep(2)} className={`flex-1 min-h-[44px] py-2 text-xs font-bold rounded-lg transition-colors ${mobileViewStep === 2 ? 'bg-white dark:bg-slate-900 text-blue-700 shadow-sm' : 'text-slate-500 dark:text-slate-400'}`}>Dự Án {desktopProjectsList.length > 0 && `(${desktopProjectsList.length})`}</button>
                     )}
                     {(selectedProjectDesktop !== null || !!searchTerm) && (
@@ -1132,7 +1523,7 @@ export const InspectionList: React.FC<InspectionListProps> = ({
                             <div className="flex flex-col items-center justify-center py-20">
                                 <Loader2 className="w-8 h-8 text-blue-600 dark:text-blue-400 animate-spin" />
                             </div>
-                        ) : (!selectedDateDesktop && !selectedMonthDesktop) ? (
+                        ) : !canShowCol2Projects ? (
                             <div className="flex flex-col items-center justify-center py-20 text-slate-400 dark:text-slate-500">
                                 <CalendarDays className="w-12 h-12 mb-4 opacity-20" />
                                 <p className="text-[12px] font-medium text-center">Vui lòng chọn <br/><strong>Ngày / Tháng</strong> ở bước 1</p>
@@ -1417,12 +1808,12 @@ export const InspectionList: React.FC<InspectionListProps> = ({
                 />
                 <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-700 shrink-0 flex items-center justify-between">
                     <h3 className="font-bold text-slate-700 dark:text-slate-300 tracking-tight text-xs uppercase font-mono tabular-nums">
-                        2. Công Trình / Dự Án {(!selectedDateDesktop && !selectedMonthDesktop && !startDate && !endDate && !searchTerm) ? '' : `- ${desktopProjectsList.length}`}
+                        2. Công Trình / Dự Án {!canShowCol2Projects ? '' : `- ${desktopProjectsList.length}`}
                     </h3>
                     {isProjectsLoading && <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-500 dark:text-blue-400" />}
                 </div>
                 <div className="flex-1 overflow-y-auto no-scrollbar p-2 space-y-1">
-                    {!selectedDateDesktop && !selectedMonthDesktop && !startDate && !endDate && !searchTerm ? (
+                    {!canShowCol2Projects ? (
                         <div className="flex flex-col items-center justify-center h-full text-slate-400 dark:text-slate-500 p-4 text-center">
                             <CalendarDays className="w-8 h-8 mb-2 opacity-20" />
                             <p className="text-[11px] font-medium">Vui lòng chọn <br/><strong>Ngày / Tháng</strong> ở cột 1</p>
@@ -1819,6 +2210,18 @@ export const InspectionList: React.FC<InspectionListProps> = ({
               </div>
           </div>
       )}
+
+      <ConfirmDialog
+        open={confirmBulkDeleteOpen}
+        title="Xóa hàng loạt phiếu kiểm tra"
+        message={`Bạn có chắc chắn muốn chuyển ${selectedIds.size} phiếu đã chọn vào Thùng rác?`}
+        variant="danger"
+        confirmLabel="Xác nhận xóa"
+        cancelLabel="Hủy"
+        isLoading={isBulkDeleting}
+        onConfirm={executeBulkDelete}
+        onCancel={() => !isBulkDeleting && setConfirmBulkDeleteOpen(false)}
+      />
 
     </div>
   );

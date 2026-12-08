@@ -1861,6 +1861,427 @@ export async function runMigrations() {
       }
     }
 
+    // 13. Normalize legacy `timestamp without time zone` columns (`created_at`, `qc_date`) on forms_* tables to BIGINT Unix seconds
+    if (!appliedMigrations.has('forms_timestamp_columns_to_bigint_v1')) {
+      try {
+        const formTables = [
+          'forms_pqc', 'forms_iqc', 'forms_sqc_vt', 'forms_sqc_btp', 'forms_sqc_tp',
+          'forms_sqc_mat', 'forms_fsr', 'forms_step', 'forms_fqc', 'forms_spr', 'forms_site',
+        ];
+        const convertedList: string[] = [];
+
+        for (const tbl of formTables) {
+          const tsColsRes = await query(
+            `SELECT column_name, data_type
+             FROM information_schema.columns
+             WHERE table_schema = $1
+               AND table_name = $2
+               AND column_name IN ('created_at', 'qc_date')
+               AND data_type ILIKE '%timestamp%'`,
+            [schema, tbl]
+          ).catch(() => ({ rows: [] as any[] }));
+
+          for (const colRow of tsColsRes.rows) {
+            const colName = String(colRow.column_name);
+            await query(`
+              ALTER TABLE "${schema}"."${tbl}"
+              ALTER COLUMN "${colName}" DROP DEFAULT;
+            `);
+            await query(`
+              ALTER TABLE "${schema}"."${tbl}"
+              ALTER COLUMN "${colName}" TYPE BIGINT
+              USING (
+                CASE
+                  WHEN "${colName}" IS NULL THEN NULL
+                  WHEN EXTRACT(YEAR FROM "${colName}") BETWEEN 2000 AND 2100 THEN EXTRACT(EPOCH FROM "${colName}")::BIGINT
+                  ELSE NULL
+                END
+              );
+            `);
+            if (colName === 'created_at') {
+              await query(`
+                ALTER TABLE "${schema}"."${tbl}"
+                ALTER COLUMN "created_at" SET DEFAULT (EXTRACT(EPOCH FROM NOW())::BIGINT);
+              `).catch(() => {});
+              await query(`
+                UPDATE "${schema}"."${tbl}" f
+                SET "created_at" = i."created_at"
+                FROM "${schema}"."inspections" i
+                WHERE i.id = f.id
+                  AND f."created_at" IS NULL
+                  AND i."created_at" IS NOT NULL;
+              `).catch(() => {});
+            }
+            convertedList.push(`${tbl}.${colName}`);
+          }
+        }
+
+        await markMigrationApplied('forms_timestamp_columns_to_bigint_v1');
+        if (convertedList.length > 0) {
+          migrationLogs.push(`✅ Converted legacy timestamp columns to BIGINT: ${convertedList.join(', ')}`);
+        }
+      } catch (tsMigErr: any) {
+        console.warn(`⚠️ forms_timestamp_columns_to_bigint_v1 warning:`, tsMigErr?.message);
+        migrationLogs.push(`⚠️ Timestamp-to-BIGINT migration warning: ${tsMigErr?.message}`);
+      }
+    }
+
+    // 14. Normalize VERIFIED inspections that ALREADY carry L2 signatures -> APPROVED (M05 ISO 2-Tier fix, one-time)
+    if (!appliedMigrations.has('normalize_verified_with_l2_to_approved_v1')) {
+      try {
+        const ALL_M05_TABLES_FOR_L2 = [
+          'forms_pqc',
+          'forms_iqc',
+          'forms_fqc',
+          'forms_fsr',
+          'forms_step',
+          'forms_spr',
+          'forms_sqc_vt',
+          'forms_sqc_btp',
+          'forms_sqc_tp',
+          'forms_sqc_mat',
+          'forms_site',
+        ];
+        const pool = await getPool();
+        const client = await pool.connect();
+        const normalizedIds: string[] = [];
+        const nowEpoch = Math.floor(Date.now() / 1000);
+        try {
+          await client.query('BEGIN');
+          for (const tbl of ALL_M05_TABLES_FOR_L2) {
+            const cols = await getExistingColumns(tbl);
+            if (cols.length === 0) continue;
+            const hasMgrCol = cols.includes('signature_manager');
+            const hasMgrAltCol = cols.includes('signature_mgr');
+            const hasDateMgrCol = cols.includes('date_manager');
+            const hasDataCol = cols.includes('data');
+            const sigChecks = [
+              hasMgrCol ? `NULLIF(BTRIM(COALESCE(f."signature_manager", '')), '') IS NOT NULL` : null,
+              hasMgrAltCol ? `NULLIF(BTRIM(COALESCE(f."signature_mgr", '')), '') IS NOT NULL` : null,
+              hasDataCol
+                ? `NULLIF(BTRIM(COALESCE("${schema}".try_parse_jsonb(f."data")->>'managerSignature', '')), '') IS NOT NULL`
+                : null,
+            ].filter(Boolean);
+            if (sigChecks.length === 0) continue;
+
+            const l2SigSql = `(${sigChecks.join(' OR ')})`;
+            const statusVerifiedSql = `(
+              UPPER(BTRIM(COALESCE(f."status", ''))) = 'VERIFIED'
+              OR UPPER(BTRIM(COALESCE(i."status", ''))) = 'VERIFIED'
+              ${hasDataCol ? `OR UPPER(BTRIM(COALESCE("${schema}".try_parse_jsonb(f."data")->>'status', ''))) = 'VERIFIED'` : ''}
+            )`;
+
+            const setParts = [`"status" = 'APPROVED'`];
+            if (hasDataCol) {
+              setParts.push(
+                `"data" = CASE
+                  WHEN "${schema}".try_parse_jsonb(f."data") IS NOT NULL
+                    THEN ("${schema}".try_parse_jsonb(f."data") || '{"status":"APPROVED"}'::jsonb)::text
+                  ELSE f."data"
+                END`
+              );
+            }
+            if (hasDateMgrCol && hasDataCol) {
+              setParts.push(
+                `"date_manager" = CASE
+                  WHEN f."date_manager" IS NULL
+                       AND COALESCE("${schema}".try_parse_jsonb(f."data")->>'managerDate', '') ~ '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$'
+                    THEN FLOOR(EXTRACT(EPOCH FROM (("${schema}".try_parse_jsonb(f."data")->>'managerDate')::timestamptz)))::BIGINT
+                  ELSE f."date_manager"
+                END`
+              );
+            }
+
+            const updRes = await client.query(
+              `UPDATE "${schema}"."${tbl}" AS f
+               SET ${setParts.join(', ')}
+               FROM "${schema}"."inspections" AS i
+               WHERE i."id" = f."id"
+                 AND f."deleted_at" IS NULL
+                 AND i."deleted_at" IS NULL
+                 AND UPPER(BTRIM(COALESCE(f."status", ''))) <> 'LOCKED'
+                 AND UPPER(BTRIM(COALESCE(i."status", ''))) <> 'LOCKED'
+                 AND ${statusVerifiedSql}
+                 AND ${l2SigSql}
+               RETURNING f."id"`
+            );
+            for (const row of updRes.rows) {
+              if (row?.id) normalizedIds.push(String(row.id));
+            }
+
+            // Also handle edge case where form row exists without an inspections index row
+            const orphanSetParts = [`"status" = 'APPROVED'`];
+            if (hasDataCol) {
+              orphanSetParts.push(
+                `"data" = CASE
+                  WHEN "${schema}".try_parse_jsonb(f."data") IS NOT NULL
+                    THEN ("${schema}".try_parse_jsonb(f."data") || '{"status":"APPROVED"}'::jsonb)::text
+                  ELSE f."data"
+                END`
+              );
+            }
+            const orphanRes = await client.query(
+              `UPDATE "${schema}"."${tbl}" AS f
+               SET ${orphanSetParts.join(', ')}
+               WHERE f."deleted_at" IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM "${schema}"."inspections" i WHERE i."id" = f."id")
+                 AND UPPER(BTRIM(COALESCE(f."status", ''))) <> 'LOCKED'
+                 AND (
+                   UPPER(BTRIM(COALESCE(f."status", ''))) = 'VERIFIED'
+                   ${hasDataCol ? `OR UPPER(BTRIM(COALESCE("${schema}".try_parse_jsonb(f."data")->>'status', ''))) = 'VERIFIED'` : ''}
+                 )
+                 AND ${l2SigSql}
+               RETURNING f."id"`
+            );
+            for (const row of orphanRes.rows) {
+              if (row?.id) normalizedIds.push(String(row.id));
+            }
+          }
+
+          const uniqueIds = Array.from(new Set(normalizedIds));
+          if (uniqueIds.length > 0) {
+            await client.query(
+              `UPDATE "${schema}"."inspections"
+               SET "status" = 'APPROVED',
+                   "updated_at" = $2
+               WHERE "id" = ANY($1::text[])
+                 AND "deleted_at" IS NULL
+                 AND UPPER(BTRIM(COALESCE("status", ''))) <> 'LOCKED'`,
+              [uniqueIds, nowEpoch]
+            );
+
+            await client.query(
+              `UPDATE "${schema}"."inspection_traceability_index"
+               SET "status" = 'APPROVED',
+                   "updated_at" = $2
+               WHERE "inspection_id" = ANY($1::text[])
+                 AND UPPER(BTRIM(COALESCE("status", ''))) <> 'LOCKED'`,
+              [uniqueIds, nowEpoch]
+            );
+
+            await client.query(
+              `INSERT INTO "${schema}"."audit_logs" (
+                 id, user_id, action, entity_type, entity_id, old_value, new_value, timestamp, ip_address, user_agent
+               )
+               SELECT
+                 gen_random_uuid(),
+                 'SYSTEM',
+                 'NORMALIZE_VERIFIED_WITH_L2_TO_APPROVED',
+                 'inspection',
+                 t.insp_id,
+                 '{"status":"VERIFIED"}'::jsonb,
+                 '{"status":"APPROVED","note":"Chuẩn hóa phiếu đã có chữ ký phê duyệt L2 từ VERIFIED sang APPROVED theo đúng quy trình ISO 2 tầng"}'::jsonb,
+                 $2,
+                 NULL,
+                 'migrationService:normalize_verified_with_l2_to_approved_v1'
+               FROM UNNEST($1::text[]) AS t(insp_id)`,
+              [uniqueIds, nowEpoch]
+            );
+            migrationLogs.push(`✅ Normalized ${uniqueIds.length} L2-signed VERIFIED inspections to APPROVED in ${schema}`);
+          }
+
+          await client.query('COMMIT');
+          await markMigrationApplied('normalize_verified_with_l2_to_approved_v1', {
+            normalizedCount: uniqueIds.length,
+          });
+        } catch (txErr) {
+          await client.query('ROLLBACK').catch(() => {});
+          throw txErr;
+        } finally {
+          client.release();
+        }
+      } catch (l2NormErr: any) {
+        console.warn(`⚠️ normalize_verified_with_l2_to_approved_v1 warning:`, l2NormErr?.message);
+        migrationLogs.push(`⚠️ L2 VERIFIED -> APPROVED normalization warning: ${l2NormErr?.message}`);
+      }
+    }
+
+    // 15. Clear leftover L1/L2 approval signatures & bypass reasons on DRAFT / PENDING / REJECTED records (M05, one-time)
+    if (!appliedMigrations.has('clear_stale_signatures_on_returned_status_v1')) {
+      try {
+        const ALL_M05_TABLES_FOR_CLEAR = [
+          'forms_pqc',
+          'forms_iqc',
+          'forms_fqc',
+          'forms_fsr',
+          'forms_step',
+          'forms_spr',
+          'forms_sqc_vt',
+          'forms_sqc_btp',
+          'forms_sqc_tp',
+          'forms_sqc_mat',
+          'forms_site',
+        ];
+        const pool = await getPool();
+        const client = await pool.connect();
+        const cleanedRecords: Array<{
+          id: string;
+          status: string;
+          hadL1: boolean;
+          hadL2: boolean;
+          hadBypass: boolean;
+        }> = [];
+        const nowEpoch = Math.floor(Date.now() / 1000);
+        try {
+          await client.query('BEGIN');
+          for (const tbl of ALL_M05_TABLES_FOR_CLEAR) {
+            const cols = await getExistingColumns(tbl);
+            if (cols.length === 0) continue;
+            const hasCol = (c: string) => cols.includes(c);
+            const hasDataCol = hasCol('data');
+
+            const staleChecks: string[] = [];
+            if (hasCol('signature_teamlead')) staleChecks.push(`NULLIF(BTRIM(COALESCE(f."signature_teamlead", '')), '') IS NOT NULL`);
+            if (hasCol('signature_manager')) staleChecks.push(`NULLIF(BTRIM(COALESCE(f."signature_manager", '')), '') IS NOT NULL`);
+            if (hasCol('signature_mgr')) staleChecks.push(`NULLIF(BTRIM(COALESCE(f."signature_mgr", '')), '') IS NOT NULL`);
+            if (hasCol('date_teamlead')) staleChecks.push(`f."date_teamlead" IS NOT NULL`);
+            if (hasCol('date_manager')) staleChecks.push(`f."date_manager" IS NOT NULL`);
+            if (hasDataCol) {
+              staleChecks.push(`NULLIF(BTRIM(COALESCE("${schema}".try_parse_jsonb(f."data")->>'teamLeadSignature', '')), '') IS NOT NULL`);
+              staleChecks.push(`NULLIF(BTRIM(COALESCE("${schema}".try_parse_jsonb(f."data")->>'managerSignature', '')), '') IS NOT NULL`);
+              staleChecks.push(`NULLIF(BTRIM(COALESCE("${schema}".try_parse_jsonb(f."data")->>'l2BypassReason', '')), '') IS NOT NULL`);
+              staleChecks.push(`NULLIF(BTRIM(COALESCE("${schema}".try_parse_jsonb(f."data")->>'l2_bypass_reason', '')), '') IS NOT NULL`);
+            }
+            if (staleChecks.length === 0) continue;
+
+            const setParts: string[] = [];
+            if (hasCol('signature_teamlead')) setParts.push(`"signature_teamlead" = ''`);
+            if (hasCol('name_teamlead')) setParts.push(`"name_teamlead" = ''`);
+            if (hasCol('date_teamlead')) setParts.push(`"date_teamlead" = NULL`);
+            if (hasCol('signature_manager')) setParts.push(`"signature_manager" = ''`);
+            if (hasCol('signature_mgr')) setParts.push(`"signature_mgr" = ''`);
+            if (hasCol('name_manager')) setParts.push(`"name_manager" = ''`);
+            if (hasCol('name_mgr')) setParts.push(`"name_mgr" = ''`);
+            if (hasCol('date_manager')) setParts.push(`"date_manager" = NULL`);
+            if (hasDataCol) {
+              setParts.push(
+                `"data" = CASE
+                  WHEN "${schema}".try_parse_jsonb(f."data") IS NOT NULL
+                    THEN (
+                      ("${schema}".try_parse_jsonb(f."data")
+                        - 'teamLeadSignature' - 'teamLeadName' - 'teamLeadDate' - 'date_teamlead'
+                        - 'managerSignature' - 'managerName' - 'managerDate' - 'date_manager'
+                        - 'l2BypassReason' - 'l2_bypass_reason')
+                      || '{"teamLeadSignature":"","teamLeadName":"","managerSignature":"","managerName":""}'::jsonb
+                    )::text
+                  ELSE f."data"
+                END`
+              );
+            }
+            if (setParts.length === 0) continue;
+
+            const l1DetectExpr = [
+              hasCol('signature_teamlead') ? `NULLIF(BTRIM(COALESCE(f."signature_teamlead", '')), '') IS NOT NULL` : null,
+              hasDataCol ? `NULLIF(BTRIM(COALESCE("${schema}".try_parse_jsonb(f."data")->>'teamLeadSignature', '')), '') IS NOT NULL` : null,
+            ].filter(Boolean).join(' OR ') || 'FALSE';
+
+            const l2DetectExpr = [
+              hasCol('signature_manager') ? `NULLIF(BTRIM(COALESCE(f."signature_manager", '')), '') IS NOT NULL` : null,
+              hasCol('signature_mgr') ? `NULLIF(BTRIM(COALESCE(f."signature_mgr", '')), '') IS NOT NULL` : null,
+              hasDataCol ? `NULLIF(BTRIM(COALESCE("${schema}".try_parse_jsonb(f."data")->>'managerSignature', '')), '') IS NOT NULL` : null,
+            ].filter(Boolean).join(' OR ') || 'FALSE';
+
+            const bypassDetectExpr = hasDataCol
+              ? `(NULLIF(BTRIM(COALESCE("${schema}".try_parse_jsonb(f."data")->>'l2BypassReason', '')), '') IS NOT NULL OR NULLIF(BTRIM(COALESCE("${schema}".try_parse_jsonb(f."data")->>'l2_bypass_reason', '')), '') IS NOT NULL)`
+              : 'FALSE';
+
+            const updRes = await client.query(
+              `WITH targets AS (
+                 SELECT
+                   f."id",
+                   UPPER(BTRIM(COALESCE(NULLIF(BTRIM(i."status"), ''), NULLIF(BTRIM(f."status"), ''), 'PENDING'))) AS eff_status,
+                   (${l1DetectExpr}) AS had_l1,
+                   (${l2DetectExpr}) AS had_l2,
+                   (${bypassDetectExpr}) AS had_bypass
+                 FROM "${schema}"."${tbl}" AS f
+                 LEFT JOIN "${schema}"."inspections" AS i ON i."id" = f."id"
+                 WHERE f."deleted_at" IS NULL
+                   AND (i."id" IS NULL OR i."deleted_at" IS NULL)
+                   AND UPPER(BTRIM(COALESCE(NULLIF(BTRIM(i."status"), ''), NULLIF(BTRIM(f."status"), ''), ''))) IN ('DRAFT', 'PENDING', 'SUBMITTED', 'REJECTED')
+                   AND (${staleChecks.join(' OR ')})
+               )
+               UPDATE "${schema}"."${tbl}" AS f
+               SET ${setParts.join(', ')}
+               FROM targets t
+               WHERE f."id" = t."id"
+               RETURNING f."id", t.eff_status, t.had_l1, t.had_l2, t.had_bypass`
+            );
+            for (const r of updRes.rows) {
+              if (r?.id) {
+                cleanedRecords.push({
+                  id: String(r.id),
+                  status: String(r.eff_status || 'PENDING'),
+                  hadL1: Boolean(r.had_l1),
+                  hadL2: Boolean(r.had_l2),
+                  hadBypass: Boolean(r.had_bypass),
+                });
+              }
+            }
+          }
+
+          if (cleanedRecords.length > 0) {
+            const uniqueIds = Array.from(new Set(cleanedRecords.map((r) => r.id)));
+            await client.query(
+              `UPDATE "${schema}"."inspections"
+               SET "date_manager" = NULL,
+                   "updated_at" = $2
+               WHERE "id" = ANY($1::text[])
+                 AND "deleted_at" IS NULL`,
+              [uniqueIds, nowEpoch]
+            ).catch(() => {});
+
+            for (const rec of cleanedRecords) {
+              const oldVal = {
+                status: rec.status,
+                ...(rec.hadL1 ? { teamLeadSignature: 'signed' } : {}),
+                ...(rec.hadL2 ? { managerSignature: 'signed' } : {}),
+                ...(rec.hadBypass ? { l2BypassReason: 'present' } : {}),
+              };
+              const newVal = {
+                status: rec.status,
+                teamLeadSignature: '',
+                managerSignature: '',
+                l2BypassReason: '',
+                note: 'Gỡ chữ ký L1/L2 cũ còn tồn đọng không phù hợp với trạng thái DRAFT/PENDING/REJECTED',
+              };
+              await client.query(
+                `INSERT INTO "${schema}"."audit_logs" (
+                   id, user_id, action, entity_type, entity_id, old_value, new_value, timestamp, ip_address, user_agent
+                 ) VALUES (
+                   gen_random_uuid(),
+                   'SYSTEM',
+                   'CLEAR_STALE_SIGNATURES_ON_RETURNED_STATUS',
+                   'inspection',
+                   $1,
+                   $2::jsonb,
+                   $3::jsonb,
+                   $4,
+                   NULL,
+                   'migrationService:clear_stale_signatures_on_returned_status_v1'
+                 )`,
+                [rec.id, JSON.stringify(oldVal), JSON.stringify(newVal), nowEpoch]
+              );
+            }
+            migrationLogs.push(`🧹 Cleared stale L1/L2 signatures on ${cleanedRecords.length} DRAFT/PENDING/REJECTED inspections in ${schema}`);
+          }
+
+          await client.query('COMMIT');
+          await markMigrationApplied('clear_stale_signatures_on_returned_status_v1', {
+            cleanedCount: cleanedRecords.length,
+            cleanedIds: cleanedRecords.map((r) => r.id),
+          });
+        } catch (txErr) {
+          await client.query('ROLLBACK').catch(() => {});
+          throw txErr;
+        } finally {
+          client.release();
+        }
+      } catch (clearErr: any) {
+        console.warn(`⚠️ clear_stale_signatures_on_returned_status_v1 warning:`, clearErr?.message);
+        migrationLogs.push(`⚠️ Clear stale signatures warning: ${clearErr?.message}`);
+      }
+    }
+
     console.log(`📡 ISO-DB: Migrations completed successfully in schema ${schema}`);
     try {
       fs.writeFileSync(path.join(process.cwd(), 'diag_migration.json'), JSON.stringify({

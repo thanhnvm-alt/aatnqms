@@ -7,10 +7,11 @@ import { getProxyImageUrl } from '../src/utils';
 interface LoginPageProps {
   onLoginSuccess: (user: User, remember: boolean) => void;
   users: User[];
-  dbReady?: boolean; 
+  dbReady?: boolean;
+  sessionNotice?: string;
 }
 
-export function LoginPage({ onLoginSuccess, users, dbReady = false }: LoginPageProps) {
+export function LoginPage({ onLoginSuccess, users, dbReady = false, sessionNotice }: LoginPageProps) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -71,7 +72,17 @@ export function LoginPage({ onLoginSuccess, users, dbReady = false }: LoginPageP
             }
 
             if (loginData.token) {
-                localStorage.setItem('aatn_qms_token', loginData.token);
+                try {
+                    if (rememberMe) {
+                        localStorage.setItem('aatn_qms_token', loginData.token);
+                        sessionStorage.removeItem('aatn_qms_token');
+                    } else {
+                        sessionStorage.setItem('aatn_qms_token', loginData.token);
+                        localStorage.removeItem('aatn_qms_token');
+                    }
+                } catch {
+                    try { localStorage.setItem('aatn_qms_token', loginData.token); } catch {}
+                }
             }
 
             // Check if user requires password change on first login
@@ -300,6 +311,13 @@ export function LoginPage({ onLoginSuccess, users, dbReady = false }: LoginPageP
                     </span>
                 </div>
             </div>
+
+            {!error && !successNotice && sessionNotice && (
+              <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200 text-xs p-3 rounded-lg flex items-start gap-2">
+                <Info className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                <span>{sessionNotice}</span>
+              </div>
+            )}
 
             {successNotice && (
               <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-xs p-3 rounded-lg flex items-start gap-2">

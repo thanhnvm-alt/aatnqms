@@ -688,12 +688,62 @@ export interface TraceabilityInspectionItem {
   date?: string;
   createdAt?: number;
   score?: number;
+  stage?: string;
+  subStage?: string;
+  stageKey?: string;
+  stageCode?: string;
+  stageLabel?: string;
+  stageOrder?: number;
   inspectedQuantity?: number;
   passedQuantity?: number;
   failedQuantity?: number;
+  ipoQuantity?: number;
+  unit?: string;
   summary?: string;
   matchReasons: TraceabilityMatchReason[];
   isCurrent?: boolean;
+}
+
+export interface TraceabilityStageProgress {
+  stageKey: string;
+  stageCode?: string;
+  pNumber?: number;
+  stageLabel: string;
+  stageOrder: number;
+  isFactoryPStage: boolean;
+  totalCount: number;
+  validCount: number;
+  excludedCount: number;
+  auxiliaryCount?: number;
+  fsrCount?: number;
+  stepCount?: number;
+  ipoQuantity: number;
+  unit?: string;
+  rawCheckedQuantity: number;
+  rawPassedQuantity: number;
+  checkedQuantity: number;
+  passedQuantity: number;
+  isCapped: boolean;
+  firstDate?: string;
+  lastDate?: string;
+  firstDayKey?: string;
+  lastDayKey?: string;
+  hasSequenceWarning?: boolean;
+}
+
+export interface TraceabilityStageSequenceWarning {
+  prevStageKey: string;
+  prevStageCode: string;
+  prevStageLabel: string;
+  prevFirstDate: string;
+  prevLastDate: string;
+  nextStageKey: string;
+  nextStageCode: string;
+  nextStageLabel: string;
+  nextFirstDate: string;
+  nextLastDate: string;
+  conflictType: 'START_AFTER_NEXT' | 'END_AFTER_NEXT' | 'BOTH';
+  message: string;
 }
 
 export interface TraceabilityNcrItem {
@@ -752,7 +802,18 @@ export interface TraceabilityBundle {
     openNcrs: number;
     closedNcrs: number;
     totalBookings: number;
+    ipoQuantity: number;
+    unit?: string;
+    totalCheckedQuantity: number;
+    totalPassedQuantity: number;
+    rawTotalCheckedQuantity: number;
+    rawTotalPassedQuantity: number;
+    isSummaryCapped: boolean;
+    summaryStageKey?: string;
+    summaryStageLabel?: string;
   };
+  stageProgress: TraceabilityStageProgress[];
+  stageSequenceWarnings?: TraceabilityStageSequenceWarning[];
   inspections: TraceabilityInspectionItem[];
   ncrs: TraceabilityNcrItem[];
   bookings: TraceabilityBookingItem[];

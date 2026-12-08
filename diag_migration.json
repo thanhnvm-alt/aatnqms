@@ -1,6 +1,6 @@
 {
   "schema": "appQAQC",
-  "timestamp": "2026-12-05T14:57:33.337Z",
+  "timestamp": "2026-12-08T01:49:09.550Z",
   "logs": [
     "✅ Ensured table audit_logs exists in appQAQC",
     "✅ Ensured table status_history exists in appQAQC",
@@ -42,6 +42,7 @@
     "✅ Ensured subcontractor booking & inspection tables exist in appQAQC",
     "✅ Ensured inspection_traceability_index & B-Tree indexes exist in appQAQC",
     "✅ Ensured password_resets table exists in appQAQC",
-    "✅ Ensured storage_drive_map table exists in appQAQC"
+    "✅ Ensured storage_drive_map table exists in appQAQC",
+    "🧹 Cleared stale L1/L2 signatures on 13 DRAFT/PENDING/REJECTED inspections in appQAQC"
   ]
 }

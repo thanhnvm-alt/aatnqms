@@ -35,6 +35,7 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
   const [showLockConfirm, setShowLockConfirm] = useState(false);
   const [showRejectModal, setShowRejectModal] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
+  const [rejectTargetStatus, setRejectTargetStatus] = useState<'REJECTED' | 'VERIFIED'>('REJECTED');
   const [bypassReason, setBypassReason] = useState('');
   const [actionError, setActionError] = useState('');
   const [actionSuccess, setActionSuccess] = useState('');
@@ -208,6 +209,15 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
                     actionColor = 'text-red-700 bg-red-50 dark:bg-red-900/20 dark:text-red-400';
                   } else if (log.action === 'NORMALIZE_APPROVED_TO_VERIFIED') {
                     actionLabel = 'Chuẩn hóa trạng thái L1 (VERIFIED)';
+                    actionColor = 'text-cyan-700 bg-cyan-50 dark:bg-cyan-900/20 dark:text-cyan-400';
+                  } else if (log.action === 'NORMALIZE_VERIFIED_WITH_L2_TO_APPROVED') {
+                    actionLabel = 'Chuẩn hóa trạng thái L2 (APPROVED)';
+                    actionColor = 'text-emerald-700 bg-emerald-50 dark:bg-emerald-900/20 dark:text-emerald-400';
+                  } else if (log.action === 'CLEAR_STALE_SIGNATURES_ON_RETURNED_STATUS') {
+                    actionLabel = 'Gỡ chữ ký cũ theo trạng thái';
+                    actionColor = 'text-amber-700 bg-amber-50 dark:bg-amber-900/20 dark:text-amber-400';
+                  } else if (log.action === 'RETURN_TO_VERIFIED') {
+                    actionLabel = 'Trả về L1 (VERIFIED)';
                     actionColor = 'text-cyan-700 bg-cyan-50 dark:bg-cyan-900/20 dark:text-cyan-400';
                   } else if (log.action === 'VERIFY_INSPECTION') {
                     actionLabel = 'Xác nhận L1 (VERIFIED)';
@@ -808,6 +818,8 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
     }
   };
 
+  const canReturnToVerified = isApprovedState && !is1Level && hasTeamLeadSig && (canSignL2 || isAdminUser);
+
   const handleReject = async () => {
     setActionError('');
     setActionSuccess('');
@@ -824,6 +836,7 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
       return;
     }
     setRejectReason('');
+    setRejectTargetStatus('REJECTED');
     setShowRejectModal(true);
 
     const syncRes = await syncLatestInspectionFromServer('REJECT');
@@ -838,7 +851,7 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
     setRejectConflict(false);
     setSyncNotice('');
     if (!rejectReason.trim()) {
-      setRejectError('Vui lòng nhập lý do từ chối hợp lệ.');
+      setRejectError('Vui lòng nhập lý do trả lại / từ chối hợp lệ.');
       return;
     }
     setIsProcessing(true);
@@ -849,17 +862,60 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
         return;
       }
       const baseRecord = syncRes.latest || inspection;
-      await onApprove(baseRecord.id, '', {
-        status: InspectionStatus.REJECTED,
-        summary: (baseRecord.summary || '') + '\n\n[LÝ DO TỪ CHỐI]: ' + rejectReason.trim(),
-        updatedAt: new Date().toISOString(),
-        version: baseRecord.version,
-        __baseInspection: baseRecord,
-      });
-      setShowRejectModal(false);
-      setRejectReason('');
-      setSyncNotice('');
-      setActionSuccess('Đã trả lại / từ chối hồ sơ (REJECTED). Người lập phiếu đã được thông báo.');
+      const baseStatusUpper = String(baseRecord.status || '').trim().toUpperCase();
+      const baseIs1Tier = isOneTierInspectionType(baseRecord.type);
+      const baseHasL1 = Boolean(baseRecord.teamLeadSignature && String(baseRecord.teamLeadSignature).trim());
+      const canBaseReturnVerified =
+        (baseStatusUpper === 'APPROVED' || baseStatusUpper === 'COMPLETED') &&
+        !baseIs1Tier &&
+        baseHasL1 &&
+        (canSignL2 || isAdminUser);
+
+      if (rejectTargetStatus === 'VERIFIED' && !canBaseReturnVerified) {
+        setRejectError('Chỉ có thể trả phiếu 2 cấp đã xác nhận L1 từ APPROVED về VERIFIED. Vui lòng chọn Từ chối về REJECTED.');
+        setRejectTargetStatus('REJECTED');
+        return;
+      }
+
+      if (rejectTargetStatus === 'VERIFIED') {
+        await onApprove(baseRecord.id, '', {
+          status: InspectionStatus.VERIFIED,
+          managerSignature: '',
+          managerName: '',
+          managerDate: undefined,
+          date_manager: undefined,
+          l2BypassReason: '',
+          summary: (baseRecord.summary || '') + '\n\n[TRẢ VỀ VERIFIED - GỠ DUYỆT L2]: ' + rejectReason.trim(),
+          updatedAt: new Date().toISOString(),
+          version: baseRecord.version,
+          __baseInspection: baseRecord,
+        });
+        setShowRejectModal(false);
+        setRejectReason('');
+        setSyncNotice('');
+        setActionSuccess('Đã trả hồ sơ về trạng thái VERIFIED (giữ xác nhận L1, gỡ phê duyệt L2).');
+      } else {
+        await onApprove(baseRecord.id, '', {
+          status: InspectionStatus.REJECTED,
+          teamLeadSignature: '',
+          teamLeadName: '',
+          teamLeadDate: undefined,
+          date_teamlead: undefined,
+          managerSignature: '',
+          managerName: '',
+          managerDate: undefined,
+          date_manager: undefined,
+          l2BypassReason: '',
+          summary: (baseRecord.summary || '') + '\n\n[LÝ DO TỪ CHỐI]: ' + rejectReason.trim(),
+          updatedAt: new Date().toISOString(),
+          version: baseRecord.version,
+          __baseInspection: baseRecord,
+        });
+        setShowRejectModal(false);
+        setRejectReason('');
+        setSyncNotice('');
+        setActionSuccess('Đã trả lại / từ chối hồ sơ (REJECTED) và gỡ toàn bộ chữ ký duyệt trước đó.');
+      }
     } catch (e) {
       const isConflict = isOptimisticLockConflictError(e);
       setRejectConflict(isConflict);
@@ -1504,12 +1560,77 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
                   <span>{syncNotice}</span>
                 </div>
               )}
-              <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest block">Lý do từ chối *</label>
+              {canReturnToVerified && (
+                <div className="space-y-2">
+                  <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest block">
+                    Trạng thái trả về *
+                  </label>
+                  <div className="grid grid-cols-1 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setRejectTargetStatus('REJECTED')}
+                      className={`min-h-[44px] w-full text-left p-2.5 rounded-xl border transition-all flex items-start gap-2.5 cursor-pointer ${
+                        rejectTargetStatus === 'REJECTED'
+                          ? 'bg-red-50 dark:bg-red-950/30 border-red-400 dark:border-red-700 ring-1 ring-red-300 dark:ring-red-800'
+                          : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <span
+                        className={`mt-0.5 w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                          rejectTargetStatus === 'REJECTED' ? 'border-red-600' : 'border-slate-400'
+                        }`}
+                      >
+                        {rejectTargetStatus === 'REJECTED' && <span className="w-2 h-2 rounded-full bg-red-600" />}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="text-xs font-black text-red-700 dark:text-red-300 uppercase">
+                          Từ chối về REJECTED (Gỡ cả L1 &amp; L2)
+                        </div>
+                        <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+                          Trả lại QC chỉnh sửa và gửi duyệt lại từ đầu.
+                        </p>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRejectTargetStatus('VERIFIED')}
+                      className={`min-h-[44px] w-full text-left p-2.5 rounded-xl border transition-all flex items-start gap-2.5 cursor-pointer ${
+                        rejectTargetStatus === 'VERIFIED'
+                          ? 'bg-cyan-50 dark:bg-cyan-950/30 border-cyan-500 dark:border-cyan-700 ring-1 ring-cyan-300 dark:ring-cyan-800'
+                          : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <span
+                        className={`mt-0.5 w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                          rejectTargetStatus === 'VERIFIED' ? 'border-cyan-600' : 'border-slate-400'
+                        }`}
+                      >
+                        {rejectTargetStatus === 'VERIFIED' && <span className="w-2 h-2 rounded-full bg-cyan-600" />}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="text-xs font-black text-cyan-700 dark:text-cyan-300 uppercase">
+                          Trả về VERIFIED (Giữ L1, chỉ gỡ L2)
+                        </div>
+                        <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+                          Giữ xác nhận Tổ trưởng L1, gỡ phê duyệt L2 để duyệt lại cấp L2.
+                        </p>
+                      </div>
+                    </button>
+                  </div>
+                </div>
+              )}
+              <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest block">
+                {rejectTargetStatus === 'VERIFIED' ? 'Lý do trả về VERIFIED *' : 'Lý do từ chối *'}
+              </label>
               <textarea
                 value={rejectReason}
                 onChange={e => setRejectReason(e.target.value)}
                 rows={4}
-                placeholder="Nhập lý do yêu cầu chỉnh sửa / từ chối hồ sơ..."
+                placeholder={
+                  rejectTargetStatus === 'VERIFIED'
+                    ? 'Nhập lý do trả phiếu về trạng thái VERIFIED để duyệt lại L2...'
+                    : 'Nhập lý do yêu cầu chỉnh sửa / từ chối hồ sơ...'
+                }
                 className="w-full p-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-sm font-medium outline-none focus:ring-2 ring-red-200"
               />
             </div>
@@ -1525,9 +1646,14 @@ export const TwoTierApproval: React.FC<TwoTierApprovalProps> = ({ inspection, us
                 type="button"
                 onClick={submitReject}
                 disabled={isProcessing}
-                className="min-h-[44px] sm:min-h-[36px] px-5 py-2 sm:py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-black uppercase tracking-wider flex items-center gap-2 whitespace-nowrap shrink-0"
+                className={`min-h-[44px] sm:min-h-[36px] px-5 py-2 sm:py-1.5 rounded-xl text-white text-xs font-black uppercase tracking-wider flex items-center gap-2 whitespace-nowrap shrink-0 ${
+                  rejectTargetStatus === 'VERIFIED'
+                    ? 'bg-cyan-600 hover:bg-cyan-700'
+                    : 'bg-red-600 hover:bg-red-700'
+                }`}
               >
-                <Ban className="w-4 h-4" /> Xác nhận từ chối
+                <Ban className="w-4 h-4" />
+                <span>{rejectTargetStatus === 'VERIFIED' ? 'Xác nhận trả về VERIFIED' : 'Xác nhận từ chối'}</span>
               </button>
             </footer>
           </div>

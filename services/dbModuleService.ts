@@ -1841,17 +1841,49 @@ export async function softDeleteSupplierRecord(id: string, actorId?: string | nu
 
 // --- INSPECTIONS SAVE / SOFT DELETE / TRASH / RESTORE (M05 & M12) ---
 const FORM_TABLE_COLUMN_CACHE = new Map<string, Set<string>>();
+const FORM_TABLE_COLUMN_TYPES_CACHE = new Map<string, Map<string, string>>();
+
+async function getTableColumnTypes(tableName: string): Promise<Map<string, string>> {
+  const cached = FORM_TABLE_COLUMN_TYPES_CACHE.get(tableName);
+  if (cached) return cached;
+  const res = await query(
+    `SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = 'appQAQC' AND table_name = $1`,
+    [tableName]
+  );
+  const typeMap = new Map<string, string>();
+  for (const r of res.rows) {
+    typeMap.set(String(r.column_name), String(r.data_type || '').toLowerCase());
+  }
+  FORM_TABLE_COLUMN_TYPES_CACHE.set(tableName, typeMap);
+  FORM_TABLE_COLUMN_CACHE.set(tableName, new Set(typeMap.keys()));
+  return typeMap;
+}
 
 async function getTableColumns(tableName: string): Promise<Set<string>> {
   const cached = FORM_TABLE_COLUMN_CACHE.get(tableName);
   if (cached) return cached;
-  const res = await query(
-    `SELECT column_name FROM information_schema.columns WHERE table_schema = 'appQAQC' AND table_name = $1`,
-    [tableName]
-  );
-  const cols = new Set<string>(res.rows.map((r: any) => String(r.column_name)));
-  FORM_TABLE_COLUMN_CACHE.set(tableName, cols);
-  return cols;
+  const typeMap = await getTableColumnTypes(tableName);
+  return new Set<string>(typeMap.keys());
+}
+
+function coerceValueForColumnType(val: any, pgDataType?: string): any {
+  if (val === null || val === undefined || !pgDataType) return val;
+  if (pgDataType.includes('timestamp') || pgDataType === 'date') {
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      const ms = val > 1e12 ? val : val * 1000;
+      const d = new Date(ms);
+      return Number.isNaN(d.getTime()) ? val : d.toISOString();
+    }
+    if (typeof val === 'string' && /^\d{9,14}(\.\d+)?$/.test(val.trim())) {
+      const n = Number(val.trim());
+      if (Number.isFinite(n) && n > 0) {
+        const ms = n > 1e12 ? n : n * 1000;
+        const d = new Date(ms);
+        return Number.isNaN(d.getTime()) ? val : d.toISOString();
+      }
+    }
+  }
+  return val;
 }
 
 function resolveFormTableForType(type?: string): string {
@@ -1900,7 +1932,7 @@ const ALLOWED_INSPECTION_TRANSITIONS: Record<CanonicalInspectionState, Canonical
   DRAFT: ['DRAFT', 'PENDING'],
   PENDING: ['PENDING', 'DRAFT', 'VERIFIED', 'APPROVED', 'REJECTED'],
   VERIFIED: ['VERIFIED', 'APPROVED', 'REJECTED'],
-  APPROVED: ['APPROVED', 'LOCKED', 'REJECTED'],
+  APPROVED: ['APPROVED', 'LOCKED', 'VERIFIED', 'REJECTED'],
   REJECTED: ['REJECTED', 'DRAFT', 'PENDING'],
   LOCKED: [],
 };
@@ -1953,11 +1985,23 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
 
   assertNoNewBase64DataUri(payload, existingMediaSnapshot, 'Phiếu kiểm tra');
 
-  const requestedStatus = normalizeInspectionStatus(payload.status || (existingRow ? existingRow.status : 'DRAFT'));
+  let requestedStatus = normalizeInspectionStatus(payload.status || (existingRow ? existingRow.status : 'DRAFT'));
 
   const existingCanonical = existingRow
     ? normalizeInspectionStatus(String(existingRow.status || '').trim().toUpperCase())
     : null;
+
+  const isTwoTierForm = !['IQC', 'SITE'].includes(typeUpper);
+  const prevManagerSig = String(existingFormRow?.signature_manager || existingFormExtra?.managerSignature || '').trim();
+  const nextManagerSig = String(payload.managerSignature || '').trim();
+  const prevTeamSig = String(existingFormRow?.signature_teamlead || existingFormExtra?.teamLeadSignature || '').trim();
+  const nextTeamSig = String(payload.teamLeadSignature || '').trim();
+
+  const resolvedManagerSig = String(nextManagerSig || prevManagerSig).trim();
+  const resolvedTeamLeadSig = String(nextTeamSig || prevTeamSig).trim();
+  const resolvedBypassReason = String(
+    payload.l2BypassReason ?? payload.l2_bypass_reason ?? existingFormExtra?.l2BypassReason ?? ''
+  ).trim();
 
   if (existingRow) {
     const curCanonical = existingCanonical!;
@@ -1968,6 +2012,27 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
         new Error('Phiếu kiểm tra đã ở trạng thái KHÓA (LOCKED - Immutable), tuyệt đối không thể chỉnh sửa theo quy trình ISO.'),
         { statusCode: 403 }
       );
+    }
+
+    // Defensive ISO Two-Tier Guard: Adding a new L2 signature must resolve to APPROVED (never VERIFIED)
+    if (requestedStatus === 'VERIFIED' && nextManagerSig && nextManagerSig !== prevManagerSig) {
+      requestedStatus = 'APPROVED';
+    }
+    if (requestedStatus === 'VERIFIED' && curCanonical !== 'APPROVED' && nextManagerSig) {
+      throw Object.assign(
+        new Error('Phiếu kiểm tra đã có chữ ký phê duyệt cấp L2, không thể lưu ở trạng thái VERIFIED (phải là APPROVED hoặc LOCKED).'),
+        { statusCode: 400 }
+      );
+    }
+
+    // Returning APPROVED -> VERIFIED requires a two-tier form that actually holds an L1 signature
+    if (curCanonical === 'APPROVED' && requestedStatus === 'VERIFIED') {
+      if (!isTwoTierForm || !prevTeamSig) {
+        throw Object.assign(
+          new Error('Chỉ có thể trả hồ sơ 2 cấp đã có xác nhận L1 từ APPROVED về VERIFIED. Phiếu 1 cấp hoặc duyệt vượt cấp cần trả lại REJECTED.'),
+          { statusCode: 400 }
+        );
+      }
     }
 
     // 2. Enforce strict ISO State Machine transition allow-list
@@ -2011,8 +2076,17 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
       const canSign2 = hasServerInspectionApprovalPermission(actorUser, typeUpper, 'SIGN2');
 
       if (curCanonical !== requestedStatus) {
-        if (requestedStatus === 'VERIFIED' && !canSign1 && !canSign2 && !isServerAdmin(actorUser)) {
-          throw Object.assign(new Error('Không đủ thẩm quyền RBAC (Cấp L1 / Tổ trưởng / QA / Admin) để xác nhận phiếu (VERIFIED).'), { statusCode: 403 });
+        if (requestedStatus === 'VERIFIED') {
+          if (curCanonical === 'APPROVED') {
+            if (!canSign2 && !isServerAdmin(actorUser)) {
+              throw Object.assign(
+                new Error('Chỉ cấp L2 / Trưởng phòng / QA / Admin mới có quyền trả lại hồ sơ đã duyệt L2 về trạng thái VERIFIED.'),
+                { statusCode: 403 }
+              );
+            }
+          } else if (!canSign1 && !canSign2 && !isServerAdmin(actorUser)) {
+            throw Object.assign(new Error('Không đủ thẩm quyền RBAC (Cấp L1 / Tổ trưởng / QA / Admin) để xác nhận phiếu (VERIFIED).'), { statusCode: 403 });
+          }
         }
         if ((requestedStatus === 'APPROVED' || requestedStatus === 'LOCKED') && !canSign2 && !isServerAdmin(actorUser)) {
           throw Object.assign(new Error(`Không đủ thẩm quyền RBAC (Cấp L2 / Trưởng phòng / QA / Admin) để chuyển phiếu sang ${requestedStatus}.`), { statusCode: 403 });
@@ -2027,31 +2101,16 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
         }
       }
 
-      const prevManagerSig = String(existingFormRow?.signature_manager || existingFormExtra?.managerSignature || '').trim();
-      const nextManagerSig = String(payload.managerSignature || '').trim();
       if (nextManagerSig && nextManagerSig !== prevManagerSig && !canSign2 && !isServerAdmin(actorUser)) {
         throw Object.assign(new Error('Không đủ thẩm quyền RBAC (Cấp L2 / SIGN2) để ký phê duyệt L2.'), { statusCode: 403 });
       }
 
-      const prevTeamSig = String(existingFormRow?.signature_teamlead || existingFormExtra?.teamLeadSignature || '').trim();
-      const nextTeamSig = String(payload.teamLeadSignature || '').trim();
       if (nextTeamSig && nextTeamSig !== prevTeamSig && !canSign1 && !canSign2 && !isServerAdmin(actorUser)) {
         throw Object.assign(new Error('Không đủ thẩm quyền RBAC (Cấp L1 / SIGN1) để ký xác nhận L1.'), { statusCode: 403 });
       }
     }
 
     // 5. L2 Signature prerequisite before APPROVED (for 2-tier forms) and LOCKED (ISO Two-Tier Enforcement)
-    const isTwoTierForm = !['IQC', 'SITE'].includes(typeUpper);
-    const resolvedManagerSig = String(
-      payload.managerSignature || existingFormRow?.signature_manager || existingFormExtra?.managerSignature || ''
-    ).trim();
-    const resolvedTeamLeadSig = String(
-      payload.teamLeadSignature || existingFormRow?.signature_teamlead || existingFormExtra?.teamLeadSignature || ''
-    ).trim();
-    const resolvedBypassReason = String(
-      payload.l2BypassReason ?? payload.l2_bypass_reason ?? existingFormExtra?.l2BypassReason ?? ''
-    ).trim();
-
     if (isTwoTierForm && requestedStatus === 'APPROVED' && curCanonical !== 'APPROVED') {
       if (!resolvedManagerSig) {
         throw Object.assign(
@@ -2142,80 +2201,156 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
   const nextVersion = existingRow ? (maxExistingVersion > 0 ? maxExistingVersion + 1 : 2) : 1;
   const inspectorName = payload.inspectorName || payload.inspector || payload.created_by || '';
 
+  // Deterministic status-driven signature sanitization:
+  // - DRAFT / PENDING / REJECTED: clear both L1 & L2 approvals + bypass reason
+  // - VERIFIED: preserve L1, clear L2 approval + bypass reason
+  const shouldClearL1AndL2 =
+    requestedStatus === 'DRAFT' ||
+    requestedStatus === 'PENDING' ||
+    requestedStatus === 'REJECTED';
+  const shouldClearL2Only = requestedStatus === 'VERIFIED';
+
+  const sanitizedPayload: Record<string, any> = { ...payload };
+  if (shouldClearL1AndL2) {
+    sanitizedPayload.teamLeadSignature = '';
+    sanitizedPayload.teamLeadName = '';
+    delete sanitizedPayload.teamLeadDate;
+    delete sanitizedPayload.date_teamlead;
+    sanitizedPayload.managerSignature = '';
+    sanitizedPayload.managerName = '';
+    delete sanitizedPayload.managerDate;
+    delete sanitizedPayload.date_manager;
+    delete sanitizedPayload.l2BypassReason;
+    delete sanitizedPayload.l2_bypass_reason;
+  } else if (shouldClearL2Only) {
+    sanitizedPayload.managerSignature = '';
+    sanitizedPayload.managerName = '';
+    delete sanitizedPayload.managerDate;
+    delete sanitizedPayload.date_manager;
+    delete sanitizedPayload.l2BypassReason;
+    delete sanitizedPayload.l2_bypass_reason;
+  }
+
   // 1. Upsert into corresponding forms_* table dynamically matching exact table columns
-  const cols = await getTableColumns(tableName);
-  const resolvedStage = String(payload.stage || payload.inspectionStage || '').trim();
-  const resolvedSubStage = String(payload.subStage || payload.sub_stage || '').trim();
-  const resolvedL2BypassReason = firstNonEmptyStr(
-    payload.l2BypassReason,
-    payload.l2_bypass_reason,
-    existingFormExtra?.l2BypassReason
-  );
-  const fullData = {
-    ...payload,
+  const colTypes = await getTableColumnTypes(tableName);
+  const cols = new Set<string>(colTypes.keys());
+  const resolvedStage = String(sanitizedPayload.stage || sanitizedPayload.inspectionStage || '').trim();
+  const resolvedSubStage = String(sanitizedPayload.subStage || sanitizedPayload.sub_stage || '').trim();
+  const resolvedL2BypassReason =
+    shouldClearL1AndL2 || shouldClearL2Only
+      ? ''
+      : firstNonEmptyStr(
+          sanitizedPayload.l2BypassReason,
+          sanitizedPayload.l2_bypass_reason,
+          existingFormExtra?.l2BypassReason
+        );
+  const fullData: Record<string, any> = {
+    ...sanitizedPayload,
     id,
     type: typeUpper,
     stage: resolvedStage,
-    ...(payload.inspectionStage || resolvedStage ? { inspectionStage: payload.inspectionStage || resolvedStage } : {}),
+    ...(sanitizedPayload.inspectionStage || resolvedStage
+      ? { inspectionStage: sanitizedPayload.inspectionStage || resolvedStage }
+      : {}),
     subStage: resolvedSubStage,
     ...(resolvedL2BypassReason ? { l2BypassReason: resolvedL2BypassReason } : {}),
     status: statusVal,
     version: nextVersion,
     updated_at: nowTs,
   };
+  if (shouldClearL1AndL2) {
+    delete fullData.teamLeadDate;
+    delete fullData.date_teamlead;
+  }
+  if (shouldClearL1AndL2 || shouldClearL2Only) {
+    delete fullData.managerDate;
+    delete fullData.date_manager;
+    delete fullData.l2BypassReason;
+    delete fullData.l2_bypass_reason;
+  }
+
+  const parseUnixSecOptional = (val: any): number | null => {
+    if (val === null || val === undefined || val === '') return null;
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      return val > 1e12 ? Math.floor(val / 1000) : Math.floor(val);
+    }
+    if (typeof val === 'string') {
+      const s = val.trim();
+      if (!s) return null;
+      if (/^\d{9,14}(\.\d+)?$/.test(s)) {
+        const n = Number(s);
+        return Number.isFinite(n) && n > 0 ? (n > 1e12 ? Math.floor(n / 1000) : Math.floor(n)) : null;
+      }
+      const parsed = Date.parse(s);
+      if (!Number.isNaN(parsed) && parsed > 0) return Math.floor(parsed / 1000);
+    }
+    return null;
+  };
+  const qcDateTs = parseUnixSecOptional(sanitizedPayload.qcDate ?? sanitizedPayload.date_qc);
+  const teamLeadDateTs = shouldClearL1AndL2
+    ? null
+    : parseUnixSecOptional(sanitizedPayload.teamLeadDate ?? sanitizedPayload.date_teamlead);
+  const managerDateTs =
+    shouldClearL1AndL2 || shouldClearL2Only
+      ? null
+      : parseUnixSecOptional(sanitizedPayload.managerDate ?? sanitizedPayload.date_manager);
+
   const candidateValues: Record<string, any> = {
     id,
     type: typeUpper,
-    ma_ct: payload.ma_ct || '',
-    ten_ct: payload.ten_ct || '',
-    ten_hang_muc: payload.ten_hang_muc || '',
-    po_number: payload.po_number || payload.poNumber || null,
-    ma_nha_may: payload.ma_nha_may || payload.supplier || '',
-    supplier: payload.supplier || payload.ma_nha_may || '',
-    supplier_address: payload.supplierAddress || '',
-    workshop: payload.workshop || '',
-    location: payload.location || '',
+    ma_ct: sanitizedPayload.ma_ct || '',
+    ten_ct: sanitizedPayload.ten_ct || '',
+    ten_hang_muc: sanitizedPayload.ten_hang_muc || '',
+    po_number: sanitizedPayload.po_number || sanitizedPayload.poNumber || null,
+    ma_nha_may: sanitizedPayload.ma_nha_may || sanitizedPayload.supplier || '',
+    supplier: sanitizedPayload.supplier || sanitizedPayload.ma_nha_may || '',
+    supplier_address: sanitizedPayload.supplierAddress || '',
+    workshop: sanitizedPayload.workshop || '',
+    location: sanitizedPayload.location || '',
     inspector: inspectorName,
     inspector_name: inspectorName,
     status: statusVal,
     date: dateTs,
-    score: payload.score !== undefined ? Number(payload.score) : null,
-    summary: payload.summary || '',
-    headcode: payload.headcode || '',
+    date_qc: qcDateTs,
+    score: sanitizedPayload.score !== undefined ? Number(sanitizedPayload.score) : null,
+    summary: sanitizedPayload.summary || '',
+    headcode: sanitizedPayload.headcode || '',
     stage: resolvedStage,
     sub_stage: resolvedSubStage,
-    dvt: payload.dvt || '',
-    so_luong_ipo: payload.so_luong_ipo ?? null,
-    inspected_qty: payload.inspectedQuantity ?? null,
-    passed_qty: payload.passedQuantity ?? null,
-    failed_qty: payload.failedQuantity ?? null,
-    floor_plan_id: payload.floor_plan_id || null,
-    coord_x: payload.coord_x ?? null,
-    coord_y: payload.coord_y ?? null,
-    responsible_person: payload.responsiblePerson || '',
-    signature_qc: payload.signature || '',
-    signature_manager: payload.managerSignature || '',
-    signature_mgr: payload.managerSignature || '',
-    name_manager: payload.managerName || '',
-    name_mgr: payload.managerName || '',
-    signature_teamlead: payload.teamLeadSignature || '',
-    name_teamlead: payload.teamLeadName || '',
-    signature_production: payload.productionSignature || '',
-    name_production: payload.productionName || '',
-    comment_production: payload.productionComment || '',
-    pm_signature: payload.pmSignature || '',
-    pm_name: payload.pmName || '',
-    pm_comment: payload.pmComment || '',
-    items_json: JSON.stringify(payload.items || []),
-    materials_json: JSON.stringify(payload.materials || []),
-    images_json: JSON.stringify(payload.images || []),
-    delivery_images_json: JSON.stringify(payload.deliveryNoteImages || []),
-    report_images_json: JSON.stringify(payload.reportImages || []),
-    comments_json: JSON.stringify(payload.comments || []),
-    supporting_docs_json: JSON.stringify(payload.supportingDocs || []),
-    reference_docs_json: JSON.stringify(payload.referenceDocs || []),
-    booking_id: payload.booking_id || payload.bookingId || null,
-    booking_code: payload.booking_code || payload.bookingCode || null,
+    dvt: sanitizedPayload.dvt || '',
+    so_luong_ipo: sanitizedPayload.so_luong_ipo ?? null,
+    inspected_qty: sanitizedPayload.inspectedQuantity ?? null,
+    passed_qty: sanitizedPayload.passedQuantity ?? null,
+    failed_qty: sanitizedPayload.failedQuantity ?? null,
+    floor_plan_id: sanitizedPayload.floor_plan_id || null,
+    coord_x: sanitizedPayload.coord_x ?? null,
+    coord_y: sanitizedPayload.coord_y ?? null,
+    responsible_person: sanitizedPayload.responsiblePerson || '',
+    signature_qc: sanitizedPayload.signature || '',
+    signature_manager: sanitizedPayload.managerSignature || '',
+    signature_mgr: sanitizedPayload.managerSignature || '',
+    name_manager: sanitizedPayload.managerName || '',
+    name_mgr: sanitizedPayload.managerName || '',
+    date_manager: managerDateTs,
+    signature_teamlead: sanitizedPayload.teamLeadSignature || '',
+    name_teamlead: sanitizedPayload.teamLeadName || '',
+    date_teamlead: teamLeadDateTs,
+    signature_production: sanitizedPayload.productionSignature || '',
+    name_production: sanitizedPayload.productionName || '',
+    comment_production: sanitizedPayload.productionComment || '',
+    pm_signature: sanitizedPayload.pmSignature || '',
+    pm_name: sanitizedPayload.pmName || '',
+    pm_comment: sanitizedPayload.pmComment || '',
+    items_json: JSON.stringify(sanitizedPayload.items || []),
+    materials_json: JSON.stringify(sanitizedPayload.materials || []),
+    images_json: JSON.stringify(sanitizedPayload.images || []),
+    delivery_images_json: JSON.stringify(sanitizedPayload.deliveryNoteImages || []),
+    report_images_json: JSON.stringify(sanitizedPayload.reportImages || []),
+    comments_json: JSON.stringify(sanitizedPayload.comments || []),
+    supporting_docs_json: JSON.stringify(sanitizedPayload.supportingDocs || []),
+    reference_docs_json: JSON.stringify(sanitizedPayload.referenceDocs || []),
+    booking_id: sanitizedPayload.booking_id || sanitizedPayload.bookingId || null,
+    booking_code: sanitizedPayload.booking_code || sanitizedPayload.bookingCode || null,
     data: JSON.stringify(fullData),
     created_by: inspectorName,
     created_at: createdTs,
@@ -2232,7 +2367,7 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
       `INSERT INTO ${SCHEMA}."${tableName}" (${activeCols.map((c) => `"${c}"`).join(', ')})
        VALUES (${placeholders})
        ON CONFLICT (id) DO UPDATE SET ${updates}`,
-      activeCols.map((c) => candidateValues[c])
+      activeCols.map((c) => coerceValueForColumnType(candidateValues[c], colTypes.get(c)))
     );
   }
 
@@ -2241,11 +2376,15 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
   const exportFields = hasExportCacheCols
     ? computeInspectionExportFields(fullData, payload.materials || [], payload.items || [])
     : null;
+  const hasInspDateManager = inspCols.has('date_manager');
+  const hasInspDateQc = inspCols.has('date_qc');
   const inspIdxCols = [
     'id', 'created_at', 'updated_at', 'created_by', 'ma_ct', 'ten_ct', 'ma_nha_may', 'ten_hang_muc',
     'workshop', 'status', 'type', 'score', 'headcode', 'stage', 'sub_stage',
     'inspected_qty', 'passed_qty', 'failed_qty', 'so_luong_ipo', 'priority', 'date', 'po_number',
     ...(hasInspVersion ? ['version'] : []),
+    ...(hasInspDateManager ? ['date_manager'] : []),
+    ...(hasInspDateQc ? ['date_qc'] : []),
     ...(hasExportCacheCols ? ['export_summary', 'export_unit'] : []),
   ];
   const inspIdxVals: any[] = [
@@ -2253,25 +2392,27 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
     createdTs,
     nowTs,
     inspectorName,
-    payload.ma_ct || '',
-    payload.ten_ct || '',
-    payload.ma_nha_may || payload.supplier || '',
-    payload.ten_hang_muc || '',
-    payload.workshop || '',
+    sanitizedPayload.ma_ct || '',
+    sanitizedPayload.ten_ct || '',
+    sanitizedPayload.ma_nha_may || sanitizedPayload.supplier || '',
+    sanitizedPayload.ten_hang_muc || '',
+    sanitizedPayload.workshop || '',
     statusVal,
     typeUpper,
-    payload.score !== undefined ? Number(payload.score) : null,
-    payload.headcode || '',
+    sanitizedPayload.score !== undefined ? Number(sanitizedPayload.score) : null,
+    sanitizedPayload.headcode || '',
     resolvedStage,
     resolvedSubStage,
-    payload.inspectedQuantity ?? null,
-    payload.passedQuantity ?? null,
-    payload.failedQuantity ?? null,
-    payload.so_luong_ipo ?? null,
-    payload.priority || null,
+    sanitizedPayload.inspectedQuantity ?? null,
+    sanitizedPayload.passedQuantity ?? null,
+    sanitizedPayload.failedQuantity ?? null,
+    sanitizedPayload.so_luong_ipo ?? null,
+    sanitizedPayload.priority || null,
     dateTs,
-    payload.po_number || payload.poNumber || null,
+    sanitizedPayload.po_number || sanitizedPayload.poNumber || null,
     ...(hasInspVersion ? [nextVersion] : []),
+    ...(hasInspDateManager ? [managerDateTs] : []),
+    ...(hasInspDateQc ? [qcDateTs] : []),
     ...(hasExportCacheCols ? [exportFields?.exportSummary ?? '', exportFields?.exportUnit ?? ''] : []),
   ];
   const inspIdxPlaceholders = inspIdxVals.map((_, idx) => `$${idx + 1}`).join(', ');
@@ -2295,6 +2436,8 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
     ? 'LOCK_INSPECTION'
     : statusUpper === 'APPROVED'
     ? 'APPROVE_INSPECTION'
+    : statusUpper === 'VERIFIED' && existingCanonical === 'APPROVED'
+    ? 'RETURN_TO_VERIFIED'
     : statusUpper === 'VERIFIED'
     ? 'VERIFY_INSPECTION'
     : statusUpper === 'REJECTED'
@@ -2679,7 +2822,7 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
   return {
     success: true,
     inspection: {
-      ...payload,
+      ...sanitizedPayload,
       ...fullData,
       id,
       type: typeUpper,
@@ -2861,6 +3004,25 @@ async function dispatchInspectionTransitionNotifications(params: {
             message: `${inspectorName || actorDisplayName} vừa gửi phiếu ${typeUpper} (${projectLabel}) chờ Tổ trưởng L1 xác nhận.`,
           })
         );
+      }
+    } else if (nextStatus === 'VERIFIED' && prevStatus === 'APPROVED') {
+      // Returned from APPROVED -> VERIFIED (L1 preserved, L2 cleared) -> notify L2 approvers & creator
+      activeUsers
+        .filter((u) => hasServerInspectionApprovalPermission(u, typeUpper, 'SIGN2'))
+        .forEach((u) =>
+          addTarget(u, {
+            type: 'INFO',
+            title: `Phiếu ${typeUpper} trả về VERIFIED`,
+            message: `${actorDisplayName} đã trả phiếu ${typeUpper} (${projectLabel}) về trạng thái VERIFIED (giữ xác nhận L1, gỡ duyệt L2) để rà soát lại.`,
+          })
+        );
+
+      if (inspectorUser) {
+        addTarget(inspectorUser, {
+          type: 'INFO',
+          title: 'Phiếu được trả về bước L1 (VERIFIED)',
+          message: `${actorDisplayName} đã trả phiếu ${typeUpper} (${projectLabel}) từ APPROVED về VERIFIED để duyệt lại cấp L2.`,
+        });
       }
     } else if (nextStatus === 'VERIFIED') {
       // L1 signed -> notify ALL L2 approvers + notify inspector

@@ -5,6 +5,8 @@ import {
   TraceabilityBundle,
   TraceabilityMatchReason,
   TraceabilityInspectionItem,
+  TraceabilityStageProgress,
+  TraceabilityStageSequenceWarning,
   TraceabilityNcrItem,
   TraceabilityBookingItem,
 } from '../types';
@@ -15,6 +17,14 @@ import {
 } from '../services/apiService';
 import { getProxyImageUrl } from '../src/utils';
 import { formatDisplayDate } from '../lib/utils';
+import { roundQty, calcQtyRatePercent } from '../src/utils/quantityMath';
+import {
+  isTraceabilityQtyValidStatus,
+  isTraceabilityPStageQtyEligible,
+  resolveTraceStageInfo,
+  resolveTraceDayInfo,
+  detectStageSequenceWarnings,
+} from '../src/utils/traceabilityStage';
 import {
   GitBranch,
   ChevronRight,
@@ -70,9 +80,9 @@ const TYPE_LABELS: Record<string, string> = {
   PQC: 'PQC · Sản xuất',
   STEP: 'STEP · Sơn / Vecni',
   FQC: 'FQC · Thành phẩm',
-  SPR: 'SPR · Trước lắp đặt',
-  FSR: 'FSR · Công trường',
-  SITE: 'SITE · Mặt bằng',
+  SPR: 'SPR · Kiểm mẫu',
+  FSR: 'FSR · Mẫu đầu tiên',
+  SITE: 'SITE · Công trường',
 };
 
 function renderInspectionStatusMeta(status: string): {
@@ -214,6 +224,8 @@ export const TraceabilityPanel: React.FC<TraceabilityPanelProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<FilterTab>('ALL');
+  const [selectedStageKey, setSelectedStageKey] = useState<string | null>(null);
+  const [collapsedStageKeys, setCollapsedStageKeys] = useState<Record<string, boolean>>({});
   const [searchFilter, setSearchFilter] = useState('');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [expandedNcrIds, setExpandedNcrIds] = useState<Record<string, boolean>>({});
@@ -255,6 +267,8 @@ export const TraceabilityPanel: React.FC<TraceabilityPanelProps> = ({
   );
 
   useEffect(() => {
+    setSelectedStageKey(null);
+    setCollapsedStageKeys({});
     const controller = new AbortController();
     loadTraceability(controller.signal);
     return () => controller.abort();
@@ -264,17 +278,149 @@ export const TraceabilityPanel: React.FC<TraceabilityPanelProps> = ({
     setExpandedNcrIds((prev) => ({ ...prev, [ncrId]: !prev[ncrId] }));
   };
 
+  const toggleStageGroup = (stageKey: string) => {
+    setCollapsedStageKeys((prev) => ({ ...prev, [stageKey]: !prev[stageKey] }));
+  };
+
   const normalizedQuery = searchFilter.trim().toLowerCase();
+
+  const formatQtyDisplay = (val?: number | null): string => {
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) return '0';
+    return String(roundQty(Number(val)));
+  };
 
   const filteredInspections = useMemo(() => {
     const list = bundle?.inspections || [];
-    if (!normalizedQuery) return list;
-    return list.filter((it) =>
-      [it.id, it.type, it.maNhaMay, it.poNumber, it.prNumber, it.tenHangMuc, it.maCt, it.workshop, it.supplier, it.inspectorName]
+    const byStage = selectedStageKey
+      ? list.filter((it) => it.stageKey === selectedStageKey)
+      : list;
+    if (!normalizedQuery) return byStage;
+    return byStage.filter((it) =>
+      [
+        it.id,
+        it.type,
+        it.stage,
+        it.subStage,
+        it.stageLabel,
+        it.maNhaMay,
+        it.poNumber,
+        it.prNumber,
+        it.tenHangMuc,
+        it.maCt,
+        it.workshop,
+        it.supplier,
+        it.inspectorName,
+      ]
         .filter(Boolean)
         .some((v) => String(v).toLowerCase().includes(normalizedQuery))
     );
-  }, [bundle?.inspections, normalizedQuery]);
+  }, [bundle?.inspections, normalizedQuery, selectedStageKey]);
+
+  const effectiveSequenceWarnings: TraceabilityStageSequenceWarning[] = useMemo(() => {
+    if (Array.isArray(bundle?.stageSequenceWarnings)) {
+      return bundle.stageSequenceWarnings;
+    }
+    if (Array.isArray(bundle?.stageProgress) && bundle.stageProgress.length > 0) {
+      return detectStageSequenceWarnings(bundle.stageProgress);
+    }
+    return [];
+  }, [bundle?.stageSequenceWarnings, bundle?.stageProgress]);
+
+  const groupedInspectionSections = useMemo(() => {
+    const progressByKey = new Map<string, TraceabilityStageProgress>();
+    for (const sp of bundle?.stageProgress || []) {
+      progressByKey.set(sp.stageKey, sp);
+    }
+
+    type GroupAcc = {
+      stageKey: string;
+      stageCode?: string;
+      stageLabel: string;
+      stageOrder: number;
+      items: TraceabilityInspectionItem[];
+    };
+    const groupsMap = new Map<string, GroupAcc>();
+
+    for (const item of filteredInspections) {
+      const sInfo = resolveTraceStageInfo(item.type, item.stage, item.subStage);
+      const key = item.stageKey || sInfo.stageKey;
+      const meta = progressByKey.get(key);
+      let grp = groupsMap.get(key);
+      if (!grp) {
+        grp = {
+          stageKey: key,
+          stageCode: item.stageCode || meta?.stageCode || sInfo.stageCode,
+          stageLabel: meta?.stageLabel || item.stageLabel || sInfo.stageLabel,
+          stageOrder: meta?.stageOrder ?? item.stageOrder ?? sInfo.stageOrder,
+          items: [],
+        };
+        groupsMap.set(key, grp);
+      }
+      grp.items.push(item);
+    }
+
+    const sections = Array.from(groupsMap.values()).map((grp) => {
+      const meta = progressByKey.get(grp.stageKey);
+      let firstDate = meta?.firstDate;
+      let lastDate = meta?.lastDate;
+
+      if (!firstDate || !lastDate) {
+        let fKey = '';
+        let lKey = '';
+        for (const it of grp.items) {
+          if (!isTraceabilityQtyValidStatus(it.status)) continue;
+          const dInfo = resolveTraceDayInfo(it.date, it.createdAt);
+          if (!dInfo) continue;
+          if (!fKey || dInfo.dayKey < fKey) {
+            fKey = dInfo.dayKey;
+            firstDate = dInfo.displayDate;
+          }
+          if (!lKey || dInfo.dayKey > lKey) {
+            lKey = dInfo.dayKey;
+            lastDate = dInfo.displayDate;
+          }
+        }
+      }
+
+      const prevWarnings = effectiveSequenceWarnings.filter((w) => w.prevStageKey === grp.stageKey);
+      const nextWarnings = effectiveSequenceWarnings.filter((w) => w.nextStageKey === grp.stageKey);
+      const warningBadgeText =
+        prevWarnings.length > 0
+          ? `Ngày sau ${prevWarnings.map((w) => w.nextStageCode).join(', ')}`
+          : nextWarnings.length > 0
+            ? `Ngày trước ${nextWarnings.map((w) => w.prevStageCode).join(', ')}`
+            : undefined;
+
+      const dateSpanText =
+        firstDate && lastDate
+          ? firstDate === lastDate
+            ? `(${firstDate})`
+            : `(${firstDate} - ${lastDate})`
+          : '(Chưa có ngày hợp lệ)';
+
+      const cleanTitle = grp.stageCode
+        ? grp.stageLabel.replace(new RegExp(`^${grp.stageCode}\\s*[-–·:]\\s*`, 'i'), '').trim() || grp.stageLabel
+        : grp.stageLabel;
+
+      return {
+        ...grp,
+        cleanTitle,
+        meta,
+        firstDate,
+        lastDate,
+        dateSpanText,
+        hasWarning: prevWarnings.length > 0 || nextWarnings.length > 0,
+        warningBadgeText,
+      };
+    });
+
+    sections.sort((a, b) => {
+      if (a.stageOrder !== b.stageOrder) return a.stageOrder - b.stageOrder;
+      return a.stageLabel.localeCompare(b.stageLabel, 'vi');
+    });
+
+    return sections;
+  }, [filteredInspections, bundle?.stageProgress, effectiveSequenceWarnings]);
 
   const filteredNcrs = useMemo(() => {
     const list = bundle?.ncrs || [];
@@ -396,6 +542,17 @@ export const TraceabilityPanel: React.FC<TraceabilityPanelProps> = ({
     const showNcrs = activeTab === 'ALL' || activeTab === 'NCRS';
     const showBookings = activeTab === 'ALL' || activeTab === 'BOOKINGS';
 
+    const summary = bundle.summary;
+    const stageProgressList = Array.isArray(bundle.stageProgress) ? bundle.stageProgress : [];
+    const showIpoQtySummary =
+      (summary.ipoQuantity ?? 0) > 0 ||
+      (summary.totalCheckedQuantity ?? 0) > 0 ||
+      (summary.totalPassedQuantity ?? 0) > 0;
+    const summaryPassRate =
+      (summary.ipoQuantity ?? 0) > 0
+        ? calcQtyRatePercent(summary.totalPassedQuantity, summary.ipoQuantity, 1)
+        : calcQtyRatePercent(summary.totalPassedQuantity, summary.totalCheckedQuantity, 1);
+
     return (
       <div className="space-y-4">
         {/* Metrics Summary Row */}
@@ -403,22 +560,22 @@ export const TraceabilityPanel: React.FC<TraceabilityPanelProps> = ({
           <div className="space-y-0.5">
             <span className="text-xs font-medium text-slate-500 dark:text-slate-400 block">Phiếu kiểm tra</span>
             <span className="font-mono text-base font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-              {bundle.summary.totalInspections}
+              {summary.totalInspections}
             </span>
           </div>
           <div className="space-y-0.5">
             <span className="text-xs font-medium text-slate-500 dark:text-slate-400 block">Đạt / Đã duyệt</span>
             <span className="font-mono text-base font-bold text-green-600 dark:text-green-400 tabular-nums">
-              {bundle.summary.passedInspections}
+              {summary.passedInspections}
             </span>
           </div>
           <div className="space-y-0.5">
             <span className="text-xs font-medium text-slate-500 dark:text-slate-400 block">Báo cáo NCR</span>
             <span className="font-mono text-base font-bold text-red-600 dark:text-red-400 tabular-nums">
-              {bundle.summary.totalNcrs}
-              {bundle.summary.openNcrs > 0 && (
+              {summary.totalNcrs}
+              {summary.openNcrs > 0 && (
                 <span className="text-xs font-medium text-orange-600 dark:text-orange-400 ml-1">
-                  ({bundle.summary.openNcrs} mở)
+                  ({summary.openNcrs} mở)
                 </span>
               )}
             </span>
@@ -426,10 +583,201 @@ export const TraceabilityPanel: React.FC<TraceabilityPanelProps> = ({
           <div className="space-y-0.5">
             <span className="text-xs font-medium text-slate-500 dark:text-slate-400 block">Booking GCN</span>
             <span className="font-mono text-base font-bold text-cyan-600 dark:text-cyan-400 tabular-nums">
-              {bundle.summary.totalBookings}
+              {summary.totalBookings}
             </span>
           </div>
         </div>
+
+        {/* Overall Factory-End IPO Quantity Summary (P22 or highest P-stage, capped <= SL IPO) */}
+        {showIpoQtySummary && (
+          <div className="border border-blue-200 dark:border-blue-900/60 rounded-lg bg-blue-50/50 dark:bg-blue-950/20 p-3 space-y-2">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="space-y-0.5 min-w-0">
+                <div className="text-xs font-semibold uppercase tracking-wide text-slate-700 dark:text-slate-200">
+                  Tổng sản lượng PASS / QC kiểm / SL IPO
+                </div>
+                <div className="text-xs text-slate-600 dark:text-slate-400">
+                  {summary.summaryStageLabel ? (
+                    <>
+                      Theo công đoạn cuối nhà máy:{' '}
+                      <span className="font-semibold text-blue-700 dark:text-blue-300">
+                        {summary.summaryStageLabel}
+                      </span>
+                    </>
+                  ) : (
+                    'Tổng hợp theo công đoạn cuối hiện có (trừ Nháp & Từ chối)'
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-baseline gap-1.5 font-mono tabular-nums shrink-0">
+                <span className="text-base sm:text-lg font-bold text-green-600 dark:text-green-400">
+                  {formatQtyDisplay(summary.totalPassedQuantity)}
+                </span>
+                <span className="text-xs text-slate-400">/</span>
+                <span className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100">
+                  {formatQtyDisplay(summary.totalCheckedQuantity)}
+                </span>
+                {(summary.ipoQuantity ?? 0) > 0 && (
+                  <>
+                    <span className="text-xs text-slate-400">/</span>
+                    <span className="text-base sm:text-lg font-bold text-blue-600 dark:text-blue-400">
+                      {formatQtyDisplay(summary.ipoQuantity)}
+                    </span>
+                  </>
+                )}
+                {summary.unit && (
+                  <span className="text-xs font-sans font-medium text-slate-500 dark:text-slate-400 ml-0.5">
+                    {summary.unit}
+                  </span>
+                )}
+                <span className="ml-1.5 px-1.5 py-0.5 rounded bg-green-100 dark:bg-green-900/40 text-green-700 dark:text-green-300 text-xs font-semibold">
+                  {summaryPassRate}%
+                </span>
+              </div>
+            </div>
+
+            {summary.isSummaryCapped && (
+              <div className="flex flex-wrap items-center gap-1.5 text-xs text-orange-700 dark:text-orange-300 bg-orange-50 dark:bg-orange-950/40 border border-orange-200 dark:border-orange-800/70 rounded-md px-2.5 py-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-orange-500" />
+                <span>
+                  Tổng cộng dồn thực tế ở công đoạn này là{' '}
+                  <span className="font-mono font-semibold tabular-nums">
+                    {formatQtyDisplay(summary.rawTotalPassedQuantity)} / {formatQtyDisplay(summary.rawTotalCheckedQuantity)}
+                  </span>{' '}
+                  (vượt SL IPO{' '}
+                  <span className="font-mono font-semibold tabular-nums">
+                    {formatQtyDisplay(summary.ipoQuantity)}
+                  </span>{' '}
+                  do kiểm lại/trùng đợt) — đã chặn trần chuẩn ISO theo SL IPO.
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Per-Stage Progress Breakdown */}
+        {stageProgressList.length > 0 && (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
+                Tổng hợp theo từng công đoạn ({stageProgressList.length})
+              </h4>
+              {selectedStageKey && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedStageKey(null)}
+                  className="min-h-[32px] px-2.5 py-1 rounded-md border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 cursor-pointer"
+                >
+                  Hiện tất cả công đoạn
+                </button>
+              )}
+            </div>
+
+            <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-slate-900 overflow-hidden">
+              {stageProgressList.map((st: TraceabilityStageProgress) => {
+                const isSelected = selectedStageKey === st.stageKey;
+                const denom = st.ipoQuantity > 0 ? st.ipoQuantity : st.checkedQuantity;
+                const passPctNum = denom > 0 ? Math.min(100, Math.round((st.passedQuantity / denom) * 1000) / 10) : 0;
+                const checkedPctNum = denom > 0 ? Math.min(100, Math.round((st.checkedQuantity / denom) * 1000) / 10) : 0;
+
+                return (
+                  <button
+                    key={st.stageKey}
+                    type="button"
+                    onClick={() => setSelectedStageKey(isSelected ? null : st.stageKey)}
+                    className={`w-full text-left px-3 py-2.5 transition-colors flex flex-col gap-1.5 cursor-pointer ${
+                      isSelected
+                        ? 'bg-blue-50/70 dark:bg-blue-950/30'
+                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                    }`}
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                        {st.stageCode && (
+                          <span className="font-mono text-xs font-bold px-1.5 py-0.5 rounded bg-blue-100 dark:bg-blue-900/50 text-blue-700 dark:text-blue-300 shrink-0">
+                            {st.stageCode}
+                          </span>
+                        )}
+                        <span className="text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-100 truncate">
+                          {st.stageLabel}
+                        </span>
+                        <span className="text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                          · {st.validCount} {st.isFactoryPStage ? 'phiếu PQC' : 'phiếu'}
+                          {(st.auxiliaryCount ?? 0) > 0 && (
+                            <span className="text-cyan-700 dark:text-cyan-400">
+                              {' '}
+                              (+{[
+                                (st.fsrCount ?? 0) > 0 ? `${st.fsrCount} FSR` : '',
+                                (st.stepCount ?? 0) > 0 ? `${st.stepCount} STEP` : '',
+                                (st.auxiliaryCount ?? 0) - (st.fsrCount ?? 0) - (st.stepCount ?? 0) > 0
+                                  ? `${(st.auxiliaryCount ?? 0) - (st.fsrCount ?? 0) - (st.stepCount ?? 0)} mẫu`
+                                  : '',
+                              ]
+                                .filter(Boolean)
+                                .join(', ')})
+                            </span>
+                          )}
+                          {st.excludedCount > 0 ? ` (${st.excludedCount} nháp/từ chối)` : ''}
+                        </span>
+                        {st.isCapped && (
+                          <span
+                            title="Tổng cộng dồn các lần kiểm vượt SL IPO; số chính thức đã được chặn trần bằng SL IPO."
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-orange-50 dark:bg-orange-950/50 border border-orange-200 dark:border-orange-800 text-[11px] font-medium text-orange-700 dark:text-orange-300"
+                          >
+                            <AlertTriangle className="w-3 h-3 text-orange-500 shrink-0" />
+                            Vượt SL IPO · Thực tế kiểm {formatQtyDisplay(st.rawCheckedQuantity)}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 font-mono text-xs tabular-nums shrink-0">
+                        <span>
+                          <span className="font-bold text-green-600 dark:text-green-400">
+                            {formatQtyDisplay(st.passedQuantity)}
+                          </span>
+                          <span className="text-slate-400 mx-0.5">/</span>
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">
+                            {formatQtyDisplay(st.checkedQuantity)}
+                          </span>
+                          {st.ipoQuantity > 0 && (
+                            <>
+                              <span className="text-slate-400 mx-0.5">/</span>
+                              <span className="font-bold text-blue-600 dark:text-blue-400">
+                                {formatQtyDisplay(st.ipoQuantity)}
+                              </span>
+                            </>
+                          )}
+                          {st.unit && (
+                            <span className="font-sans text-slate-500 dark:text-slate-400 ml-1">
+                              {st.unit}
+                            </span>
+                          )}
+                        </span>
+                        <span className="w-12 text-right font-semibold text-slate-600 dark:text-slate-300">
+                          {passPctNum.toFixed(1)}%
+                        </span>
+                      </div>
+                    </div>
+
+                    {denom > 0 && (
+                      <div className="w-full h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden relative">
+                        <div
+                          className="absolute inset-y-0 left-0 bg-blue-200 dark:bg-blue-800/70 rounded-full"
+                          style={{ width: `${checkedPctNum}%` }}
+                        />
+                        <div
+                          className="absolute inset-y-0 left-0 bg-green-500 dark:bg-green-500 rounded-full"
+                          style={{ width: `${passPctNum}%` }}
+                        />
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Filter Bar + Search */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -469,124 +817,296 @@ export const TraceabilityPanel: React.FC<TraceabilityPanelProps> = ({
           </div>
         </div>
 
-        {/* Inspections List */}
+        {/* Inspections List (Grouped by Stage P with Date Span & Sequence Warnings) */}
         {showInspections && filteredInspections.length > 0 && (
-          <div className="space-y-2">
-            <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
-              Lịch sử phiếu kiểm tra ({filteredInspections.length})
-            </h4>
-            <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-slate-900 overflow-hidden">
-              {filteredInspections.map((item: TraceabilityInspectionItem) => {
-                const stMeta = renderInspectionStatusMeta(item.status);
-                const tUpper = String(item.type || '').toUpperCase();
-                const typeLabel = TYPE_LABELS[tUpper] || item.type || 'QC';
-                const reasonsText = item.matchReasons
-                  .map((r) => REASON_LABELS[r] || r)
-                  .join(' · ');
-                const dateText =
-                  item.date || (item.createdAt ? formatDisplayDate(item.createdAt) : '—');
-                const canClick = Boolean(onViewInspection && !item.isCurrent);
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
+                Lịch sử phiếu kiểm tra ({filteredInspections.length}) · {groupedInspectionSections.length} công đoạn
+              </h4>
+              {groupedInspectionSections.length >= 2 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const allCollapsed = groupedInspectionSections.every((sec) => collapsedStageKeys[sec.stageKey]);
+                    if (allCollapsed) {
+                      setCollapsedStageKeys({});
+                    } else {
+                      const nextMap: Record<string, boolean> = {};
+                      for (const sec of groupedInspectionSections) {
+                        nextMap[sec.stageKey] = true;
+                      }
+                      setCollapsedStageKeys(nextMap);
+                    }
+                  }}
+                  className="min-h-[36px] px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                >
+                  {groupedInspectionSections.every((sec) => collapsedStageKeys[sec.stageKey])
+                    ? 'Mở tất cả'
+                    : 'Thu gọn tất cả'}
+                </button>
+              )}
+            </div>
+
+            {effectiveSequenceWarnings.length > 0 && (
+              <div
+                role="alert"
+                className="rounded-lg border border-orange-200 dark:border-orange-800/70 bg-orange-50/90 dark:bg-orange-950/40 p-3 space-y-1.5"
+              >
+                <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-orange-800 dark:text-orange-200">
+                  <AlertTriangle className="w-4 h-4 text-orange-500 shrink-0" />
+                  <span>
+                    Cảnh báo ngược trình tự ngày giữa các công đoạn P ({effectiveSequenceWarnings.length})
+                  </span>
+                </div>
+                <ul className="space-y-1 pl-6 list-disc text-xs text-orange-800 dark:text-orange-300">
+                  {effectiveSequenceWarnings.map((w, idx) => (
+                    <li key={`${w.prevStageKey}-${w.nextStageKey}-${idx}`}>
+                      <span className="font-medium">{w.message}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            <div className="space-y-2.5">
+              {groupedInspectionSections.map((section) => {
+                const isCollapsed = Boolean(collapsedStageKeys[section.stageKey]);
 
                 return (
                   <div
-                    key={item.id}
-                    onClick={() => {
-                      if (canClick && onViewInspection) {
-                        if (variant === 'banner-drawer') setDrawerOpen(false);
-                        onViewInspection(item.id);
-                      }
-                    }}
-                    className={`p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 transition-colors ${
-                      item.isCurrent
-                        ? 'bg-blue-50/50 dark:bg-blue-950/20'
-                        : canClick
-                          ? 'hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer'
-                          : ''
+                    key={section.stageKey}
+                    className={`border rounded-lg bg-white dark:bg-slate-900 overflow-hidden ${
+                      section.hasWarning
+                        ? 'border-orange-200 dark:border-orange-800/80'
+                        : 'border-slate-200 dark:border-slate-800'
                     }`}
                   >
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                        <span className="font-mono text-xs font-bold text-blue-600 dark:text-blue-400 tabular-nums">
-                          {item.id}
+                    <button
+                      type="button"
+                      onClick={() => toggleStageGroup(section.stageKey)}
+                      aria-expanded={!isCollapsed}
+                      className={`w-full min-h-[44px] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-left transition-colors cursor-pointer ${
+                        section.hasWarning
+                          ? 'bg-orange-50/60 dark:bg-orange-950/25 hover:bg-orange-50 dark:hover:bg-orange-950/40'
+                          : 'bg-slate-50/80 dark:bg-slate-800/60 hover:bg-slate-100/80 dark:hover:bg-slate-800'
+                      } ${!isCollapsed ? 'border-b border-slate-200 dark:border-slate-800' : ''}`}
+                    >
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+                        {isCollapsed ? (
+                          <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
+                        ) : (
+                          <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                        )}
+                        {section.stageCode && (
+                          <span className="font-mono text-xs font-bold px-1.5 py-0.5 rounded bg-blue-100 dark:bg-blue-900/50 text-blue-700 dark:text-blue-300 shrink-0">
+                            {section.stageCode}
+                          </span>
+                        )}
+                        <span className="text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-100">
+                          {section.cleanTitle}
                         </span>
-                        <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>
-                        <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                          {typeLabel}
+                        <span className="font-mono text-xs font-semibold text-slate-600 dark:text-slate-300 tabular-nums whitespace-nowrap">
+                          {section.dateSpanText}
                         </span>
-                        <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>
-                        <span className={`inline-flex items-center gap-1 text-xs font-medium ${stMeta.textClass}`}>
-                          {stMeta.icon}
-                          {stMeta.label}
-                        </span>
+                        {section.warningBadgeText && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-orange-100 dark:bg-orange-900/60 border border-orange-200 dark:border-orange-700 text-[11px] font-semibold text-orange-800 dark:text-orange-200 whitespace-nowrap">
+                            <AlertTriangle className="w-3 h-3 text-orange-600 dark:text-orange-400 shrink-0" />
+                            {section.warningBadgeText}
+                          </span>
+                        )}
                       </div>
 
-                      {item.tenHangMuc && (
-                        <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                          {item.tenHangMuc}
-                        </p>
-                      )}
-
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
-                        {item.maNhaMay && (
-                          <span className="font-mono tabular-nums">IPO {item.maNhaMay}</span>
-                        )}
-                        {item.poNumber && (
+                      <div className="flex items-center gap-2 shrink-0 text-xs">
+                        <span className="font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                          {section.items.length} phiếu
+                        </span>
+                        {section.meta && section.meta.checkedQuantity > 0 && (
                           <>
-                            {item.maNhaMay && <span aria-hidden="true">·</span>}
-                            <span className="font-mono tabular-nums">PO {item.poNumber}</span>
-                          </>
-                        )}
-                        {item.prNumber && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-mono tabular-nums">PR {item.prNumber}</span>
-                          </>
-                        )}
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums">{dateText}</span>
-                        {item.inspectorName && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span>{item.inspectorName}</span>
-                          </>
-                        )}
-                        {reasonsText && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="text-cyan-700 dark:text-cyan-400 font-medium">{reasonsText}</span>
-                          </>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
-                      {(item.inspectedQuantity ?? 0) > 0 && (
-                        <div className="text-right font-mono text-xs tabular-nums">
-                          <span className="text-green-600 dark:text-green-400 font-semibold">
-                            {item.passedQuantity ?? 0}
-                          </span>
-                          <span className="text-slate-400 mx-0.5">/</span>
-                          <span className="text-slate-700 dark:text-slate-300">
-                            {item.inspectedQuantity}
-                          </span>
-                          {(item.failedQuantity ?? 0) > 0 && (
-                            <span className="text-red-600 dark:text-red-400 ml-1">
-                              ({item.failedQuantity} lỗi)
+                            <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums whitespace-nowrap">
+                              <span className="font-bold text-green-600 dark:text-green-400">
+                                {formatQtyDisplay(section.meta.passedQuantity)}
+                              </span>
+                              <span className="text-slate-400 mx-0.5">/</span>
+                              <span className="font-semibold text-slate-700 dark:text-slate-200">
+                                {formatQtyDisplay(section.meta.checkedQuantity)}
+                              </span>
+                              {section.meta.ipoQuantity > 0 && (
+                                <>
+                                  <span className="text-slate-400 mx-0.5">/</span>
+                                  <span className="font-bold text-blue-600 dark:text-blue-400">
+                                    {formatQtyDisplay(section.meta.ipoQuantity)}
+                                  </span>
+                                </>
+                              )}
                             </span>
-                          )}
-                        </div>
-                      )}
-                      {item.isCurrent ? (
-                        <span className="text-xs font-semibold text-blue-600 dark:text-blue-400 whitespace-nowrap">
-                          Đang mở
-                        </span>
-                      ) : canClick ? (
-                        <span className="inline-flex items-center gap-1 min-h-[36px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/30 whitespace-nowrap">
-                          {effectivePublic ? 'Xem chỉ đọc' : 'Mở phiếu'}
-                          <ChevronRight className="w-3.5 h-3.5" />
-                        </span>
-                      ) : null}
-                    </div>
+                          </>
+                        )}
+                      </div>
+                    </button>
+
+                    {!isCollapsed && (
+                      <div className="divide-y divide-slate-200 dark:divide-slate-800">
+                        {section.items.map((item: TraceabilityInspectionItem) => {
+                          const stMeta = renderInspectionStatusMeta(item.status);
+                          const tUpper = String(item.type || '').toUpperCase();
+                          const typeLabel = TYPE_LABELS[tUpper] || item.type || 'QC';
+                          const cleanStageText = String(item.stage || '').trim();
+                          const cleanSubStageText = String(item.subStage || '').trim();
+                          const stageBadgeText =
+                            cleanStageText &&
+                            cleanSubStageText &&
+                            !cleanStageText.toLowerCase().includes(cleanSubStageText.toLowerCase())
+                              ? `${cleanStageText} (${cleanSubStageText})`
+                              : cleanStageText || cleanSubStageText;
+                          const reasonsText = item.matchReasons
+                            .map((r) => REASON_LABELS[r] || r)
+                            .join(' · ');
+                          const dateText =
+                            item.date || (item.createdAt ? formatDisplayDate(item.createdAt) : '—');
+                          const canClick = Boolean(onViewInspection && !item.isCurrent);
+                          const statusValid = isTraceabilityQtyValidStatus(item.status);
+                          const itemIsPStage =
+                            Boolean(item.stageCode && /^P\d+$/i.test(item.stageCode)) ||
+                            resolveTraceStageInfo(item.type, item.stage, item.subStage).isFactoryPStage;
+                          const countsInQty = statusValid;
+                          const isSampleExcludedFromPqc =
+                            statusValid && !isTraceabilityPStageQtyEligible(item.type, itemIsPStage);
+
+                          return (
+                            <div
+                              key={item.id}
+                              onClick={() => {
+                                if (canClick && onViewInspection) {
+                                  if (variant === 'banner-drawer') setDrawerOpen(false);
+                                  onViewInspection(item.id);
+                                }
+                              }}
+                              className={`p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 transition-colors ${
+                                item.isCurrent
+                                  ? 'bg-blue-50/50 dark:bg-blue-950/20'
+                                  : canClick
+                                    ? 'hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer'
+                                    : ''
+                              }`}
+                            >
+                              <div className="min-w-0 space-y-1">
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                  <span className="font-mono text-xs font-bold text-blue-600 dark:text-blue-400 tabular-nums">
+                                    {item.id}
+                                  </span>
+                                  <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>
+                                  <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                                    {typeLabel}
+                                  </span>
+                                  {stageBadgeText && (
+                                    <>
+                                      <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>
+                                      <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 text-xs font-semibold text-blue-700 dark:text-blue-300">
+                                        {stageBadgeText}
+                                      </span>
+                                    </>
+                                  )}
+                                  <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>
+                                  <span className={`inline-flex items-center gap-1 text-xs font-medium ${stMeta.textClass}`}>
+                                    {stMeta.icon}
+                                    {stMeta.label}
+                                  </span>
+                                </div>
+
+                                {item.tenHangMuc && (
+                                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                                    {item.tenHangMuc}
+                                  </p>
+                                )}
+
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+                                  {item.maNhaMay && (
+                                    <span className="font-mono tabular-nums">IPO {item.maNhaMay}</span>
+                                  )}
+                                  {item.poNumber && (
+                                    <>
+                                      {item.maNhaMay && <span aria-hidden="true">·</span>}
+                                      <span className="font-mono tabular-nums">PO {item.poNumber}</span>
+                                    </>
+                                  )}
+                                  {item.prNumber && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="font-mono tabular-nums">PR {item.prNumber}</span>
+                                    </>
+                                  )}
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-mono tabular-nums">{dateText}</span>
+                                  {item.inspectorName && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span>{item.inspectorName}</span>
+                                    </>
+                                  )}
+                                  {reasonsText && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="text-cyan-700 dark:text-cyan-400 font-medium">{reasonsText}</span>
+                                    </>
+                                  )}
+                                  {!statusValid && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="text-slate-400 dark:text-slate-500 italic">Không cộng vào sản lượng</span>
+                                    </>
+                                  )}
+                                  {isSampleExcludedFromPqc && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="text-cyan-700 dark:text-cyan-400">Phiếu mẫu · Không cộng SL PQC</span>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
+                                {((item.inspectedQuantity ?? 0) > 0 || (item.ipoQuantity ?? 0) > 0) && (
+                                  <div className="text-right font-mono text-xs tabular-nums">
+                                    <span className={countsInQty ? 'text-green-600 dark:text-green-400 font-semibold' : 'text-slate-400 line-through'}>
+                                      {formatQtyDisplay(item.passedQuantity ?? 0)}
+                                    </span>
+                                    <span className="text-slate-400 mx-0.5">/</span>
+                                    <span className={countsInQty ? 'text-slate-800 dark:text-slate-200 font-medium' : 'text-slate-400 line-through'}>
+                                      {formatQtyDisplay(item.inspectedQuantity ?? 0)}
+                                    </span>
+                                    {(item.ipoQuantity ?? 0) > 0 && (
+                                      <>
+                                        <span className="text-slate-400 mx-0.5">/</span>
+                                        <span className="text-blue-600 dark:text-blue-400 font-semibold" title="Số lượng IPO">
+                                          {formatQtyDisplay(item.ipoQuantity)}
+                                        </span>
+                                      </>
+                                    )}
+                                    {(item.failedQuantity ?? 0) > 0 && (
+                                      <span className="text-red-600 dark:text-red-400 ml-1">
+                                        ({formatQtyDisplay(item.failedQuantity)} lỗi)
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                                {item.isCurrent ? (
+                                  <span className="text-xs font-semibold text-blue-600 dark:text-blue-400 whitespace-nowrap">
+                                    Đang mở
+                                  </span>
+                                ) : canClick ? (
+                                  <span className="inline-flex items-center gap-1 min-h-[44px] sm:min-h-[36px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/30 whitespace-nowrap">
+                                    {effectivePublic ? 'Xem chỉ đọc' : 'Mở phiếu'}
+                                    <ChevronRight className="w-3.5 h-3.5" />
+                                  </span>
+                                ) : null}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 );
               })}

@@ -19,6 +19,7 @@ import {
   TraceabilityBundle
 } from '../types.js';
 import { splitPoTokens } from '../src/utils/poTokens.js';
+import { encodeFilterArrayParam } from '../src/utils/filterParams.js';
 
 const getAuthHeaders = (): Record<string, string> => {
   try {
@@ -71,6 +72,54 @@ export function isOptimisticLockConflictError(err: unknown): boolean {
   if (Number(anyErr?.status) === 409 || Number(anyErr?.statusCode) === 409) return true;
   const msg = String(anyErr?.message || err || '').toLowerCase();
   return msg.includes('optimistic lock') || msg.includes('xung đột dữ liệu') || msg.includes('(409)');
+}
+
+export function isAuthExpiredError(err: unknown): boolean {
+  if (!err) return false;
+  const anyErr = err as any;
+  const status = Number(anyErr?.status ?? anyErr?.statusCode);
+  if (status === 401) return true;
+  const msg = String(anyErr?.message || err || '').toLowerCase();
+  return (
+    msg.includes('phiên đăng nhập không hợp lệ hoặc đã hết hạn') ||
+    msg.includes('qms-auth-expired') ||
+    msg.includes('status 401')
+  );
+}
+
+export function isAuthTokenClientValid(token?: string | null): boolean {
+  const raw = String(token || '').trim();
+  if (!raw) return false;
+  const parts = raw.split('.');
+  if (parts.length !== 3) return false;
+  try {
+    const base64Url = parts[1];
+    const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const jsonStr = decodeURIComponent(
+      atob(padded)
+        .split('')
+        .map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
+        .join('')
+    );
+    const payload = JSON.parse(jsonStr);
+    if (!payload || typeof payload !== 'object') return false;
+    if (typeof payload.exp === 'number' && payload.exp * 1000 <= Date.now() + 5000) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function hasValidStoredAuthToken(): boolean {
+  try {
+    const token = localStorage.getItem('aatn_qms_token') || sessionStorage.getItem('aatn_qms_token');
+    return isAuthTokenClientValid(token);
+  } catch {
+    return false;
+  }
 }
 
 async function apiFetch(url: string, options: RequestInit = {}, retries: number = 2): Promise<any> {
@@ -193,6 +242,11 @@ export const verifyUserCredentials = async (username: string, password: string):
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username, password }),
   });
+};
+
+export const fetchCurrentSessionUser = async (): Promise<User | null> => {
+  const res = await apiFetch('/api/auth/me', { cache: 'no-store' }, 0);
+  return res?.user || null;
 };
 
 export const changePassword = async (newPassword: string, currentPassword?: string): Promise<any> => {
@@ -385,7 +439,10 @@ export const lookupPoMaterials = async (
 const buildCleanQuery = (filters: any = {}, extra: Record<string, string> = {}) => {
   const params = new URLSearchParams();
   Object.entries({ ...(filters || {}), ...extra }).forEach(([k, v]) => {
-    if (v !== undefined && v !== null && String(v).trim() !== '') {
+    if (Array.isArray(v)) {
+      const encoded = encodeFilterArrayParam(v);
+      if (encoded) params.set(k, encoded);
+    } else if (v !== undefined && v !== null && String(v).trim() !== '') {
       params.set(k, String(v));
     }
   });
@@ -405,6 +462,19 @@ export const fetchInspectionsDates = async (filters: any = {}): Promise<{ date: 
 export const fetchInspectionsProjects = async (filters: any = {}): Promise<{ ma_ct: string, ten_ct: string, count: number }[]> => {
   const qs = buildCleanQuery(filters);
   return apiFetch(`/api/inspections/projects${qs ? `?${qs}` : ''}`);
+};
+
+export interface InspectionFilterOptionsResponse {
+  stages: string[];
+  workshops: { value: string; label: string; count: number }[];
+  inspectors: { value: string; count: number }[];
+  projects: { ma_ct: string; ten_ct: string; count: number }[];
+  types: string[];
+  statuses: string[];
+}
+
+export const fetchInspectionsFilterOptions = async (refresh = false): Promise<InspectionFilterOptionsResponse> => {
+  return apiFetch(`/api/inspections/filter-options${refresh ? '?refresh=1' : ''}`);
 };
 
 export const fetchInspectionById = async (id: string, options?: { noCache?: boolean }): Promise<Inspection | null> => {
@@ -571,7 +641,10 @@ export const permanentDeleteInspection = async (id: string): Promise<{ success: 
 export const fetchDashboardStats = async (filters: any = {}): Promise<any> => {
   const params = new URLSearchParams();
   Object.entries(filters || {}).forEach(([k, v]) => {
-    if (v !== undefined && v !== null) {
+    if (Array.isArray(v)) {
+      const encoded = encodeFilterArrayParam(v);
+      if (encoded) params.set(k, encoded);
+    } else if (v !== undefined && v !== null) {
       const str = String(v).trim();
       if (str !== '' && str !== 'ALL') {
         params.set(k, str);
@@ -1575,7 +1648,10 @@ export const importSuppliersFile = async (file: File) => importFileHelper('/api/
 export const exportInspections = async (filters: any = {}, format: string = 'csv'): Promise<ExportFileResult> => {
   const params = new URLSearchParams();
   Object.entries(filters || {}).forEach(([k, v]) => {
-    if (v !== undefined && v !== null && String(v).trim() !== '') {
+    if (Array.isArray(v)) {
+      const encoded = encodeFilterArrayParam(v);
+      if (encoded) params.set(k, encoded);
+    } else if (v !== undefined && v !== null && String(v).trim() !== '') {
       params.set(k, String(v));
     }
   });

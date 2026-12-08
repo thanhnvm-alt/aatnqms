@@ -16,6 +16,22 @@ import {
   areBookingAndSqcSuppliersCompatible,
 } from '../src/utils/poTokens.js';
 import {
+  resolveTraceStageInfo,
+  isTraceabilityQtyValidStatus,
+  isTraceabilityPStageQtyEligible,
+  resolveTraceDayInfo,
+  detectStageSequenceWarnings,
+} from '../src/utils/traceabilityStage.js';
+import {
+  parseQty,
+  roundQty,
+  sumQty,
+  isQtyGreater,
+} from '../src/utils/quantityMath.js';
+import {
+  parseFilterArrayParam,
+} from '../src/utils/filterParams.js';
+import {
   SubcontractorBooking,
   SubcontractorBookingItem,
   BookingSupplierMismatchWarning,
@@ -32,6 +48,8 @@ import {
   RelatedBookingsResponse,
   TraceabilityMatchReason,
   TraceabilityInspectionItem,
+  TraceabilityStageProgress,
+  TraceabilityStageSequenceWarning,
   TraceabilityNcrItem,
   TraceabilityBookingItem,
   TraceabilityBundle
@@ -1688,11 +1706,7 @@ function parseBoundTimestamp(val: any, isEnd: boolean): number | null {
 }
 
 function splitCsvParam(val: any): string[] {
-  if (!val) return [];
-  return String(val)
-    .split(',')
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0 && s !== 'ALL');
+  return parseFilterArrayParam(val);
 }
 
 export interface ApprovalMineScope {
@@ -1732,7 +1746,7 @@ export function buildInspectionsWhereClause(
     idx++;
   }
 
-  const types = splitCsvParam(filters.type).map((t) => t.toUpperCase());
+  const types = parseFilterArrayParam(filters.type).map((t) => t.toUpperCase());
   if (types.length > 0) {
     const expandedTypes = new Set<string>(types);
     if (expandedTypes.has('SQC_MAT')) expandedTypes.add('SQC_VT');
@@ -1741,7 +1755,7 @@ export function buildInspectionsWhereClause(
     params.push(Array.from(expandedTypes));
   }
 
-  const statuses = splitCsvParam(filters.status);
+  const statuses = parseFilterArrayParam(filters.status);
   if (statuses.length > 0) {
     clauses.push(`LOWER(TRIM(COALESCE(status, ''))) = ANY($${idx++})`);
     params.push(statuses.map((s) => s.toLowerCase()));
@@ -1788,19 +1802,19 @@ export function buildInspectionsWhereClause(
     }
   }
 
-  const qcs = splitCsvParam(filters.qc).map((q) => q.toLowerCase());
+  const qcs = parseFilterArrayParam(filters.qc).map((q) => q.toLowerCase());
   if (qcs.length > 0) {
     clauses.push(`LOWER(TRIM(COALESCE(created_by, ''))) = ANY($${idx++})`);
     params.push(qcs);
   }
 
-  const workshops = splitCsvParam(filters.workshop).map((w) => w.toLowerCase());
+  const workshops = parseFilterArrayParam(filters.workshop).map((w) => w.toLowerCase());
   if (workshops.length > 0) {
     clauses.push(`LOWER(TRIM(COALESCE(workshop, ''))) = ANY($${idx++})`);
     params.push(workshops);
   }
 
-  const stages = splitCsvParam(filters.stage).map((s) => s.toLowerCase());
+  const stages = parseFilterArrayParam(filters.stage).map((s) => s.toLowerCase());
   if (stages.length > 0) {
     clauses.push(`LOWER(TRIM(COALESCE(stage, ''))) = ANY($${idx++})`);
     params.push(stages);
@@ -1813,7 +1827,7 @@ export function buildInspectionsWhereClause(
     } else if (projRaw === '__UNASSIGNED__') {
       clauses.push(`(ma_ct IS NULL OR TRIM(ma_ct) = '')`);
     } else if (projRaw !== 'ALL') {
-      const projList = splitCsvParam(projRaw);
+      const projList = parseFilterArrayParam(projRaw);
       if (projList.length > 0) {
         const hasUnassigned = projList.includes('__UNASSIGNED__');
         const named = projList.filter((p) => p !== '__UNASSIGNED__').map((p) => p.toUpperCase());
@@ -1990,6 +2004,143 @@ export async function getInspectionsProjects(filters: any = {}): Promise<{ ma_ct
     if (cmpName !== 0) return cmpName;
     return a.ma_ct.localeCompare(b.ma_ct, 'vi');
   });
+}
+
+let cachedInspectionFilterOptions: {
+  expiresAt: number;
+  data: {
+    stages: string[];
+    workshops: { value: string; label: string; count: number }[];
+    inspectors: { value: string; count: number }[];
+    projects: { ma_ct: string; ten_ct: string; count: number }[];
+    types: string[];
+    statuses: string[];
+  };
+} | null = null;
+
+export async function getInspectionsFilterOptions(forceRefresh = false): Promise<{
+  stages: string[];
+  workshops: { value: string; label: string; count: number }[];
+  inspectors: { value: string; count: number }[];
+  projects: { ma_ct: string; ten_ct: string; count: number }[];
+  types: string[];
+  statuses: string[];
+}> {
+  const now = Date.now();
+  if (!forceRefresh && cachedInspectionFilterOptions && cachedInspectionFilterOptions.expiresAt > now) {
+    return cachedInspectionFilterOptions.data;
+  }
+
+  const baseWhere = `deleted_at IS NULL AND COALESCE(UPPER(status), '') <> 'DELETED'`;
+
+  const [stagesRes, workshopsRes, inspectorsRes, projectsList, typesRes, statusesRes, masterWorkshopsRes] =
+    await Promise.all([
+      query(
+        `SELECT TRIM(stage) AS val, COUNT(*)::int AS c
+         FROM ${SCHEMA}.inspections
+         WHERE ${baseWhere} AND stage IS NOT NULL AND TRIM(stage) <> ''
+         GROUP BY TRIM(stage)
+         ORDER BY c DESC`
+      ),
+      query(
+        `SELECT TRIM(workshop) AS val, COUNT(*)::int AS c
+         FROM ${SCHEMA}.inspections
+         WHERE ${baseWhere} AND workshop IS NOT NULL AND TRIM(workshop) <> ''
+         GROUP BY TRIM(workshop)
+         ORDER BY c DESC`
+      ),
+      query(
+        `SELECT TRIM(created_by) AS val, COUNT(*)::int AS c
+         FROM ${SCHEMA}.inspections
+         WHERE ${baseWhere} AND created_by IS NOT NULL AND TRIM(created_by) <> ''
+         GROUP BY TRIM(created_by)
+         ORDER BY c DESC`
+      ),
+      getInspectionsProjects({}),
+      query(
+        `SELECT DISTINCT UPPER(TRIM(type)) AS val
+         FROM ${SCHEMA}.inspections
+         WHERE ${baseWhere} AND type IS NOT NULL AND TRIM(type) <> ''`
+      ),
+      query(
+        `SELECT DISTINCT UPPER(TRIM(status)) AS val
+         FROM ${SCHEMA}.inspections
+         WHERE ${baseWhere} AND status IS NOT NULL AND TRIM(status) <> ''`
+      ),
+      query(
+        `SELECT code, name FROM ${SCHEMA}.workshops WHERE deleted_at IS NULL`
+      ).catch(() => ({ rows: [] })),
+    ]);
+
+  // Dedupe case-insensitively while preserving highest-count canonical label
+  const stageMap = new Map<string, string>();
+  for (const r of stagesRes.rows) {
+    const val = String(r.val || '').trim();
+    if (!val) continue;
+    const key = val.toLowerCase();
+    if (!stageMap.has(key)) stageMap.set(key, val);
+  }
+  const stages = Array.from(stageMap.values()).sort((a, b) => a.localeCompare(b, 'vi', { numeric: true }));
+
+  const masterWsNameMap = new Map<string, string>();
+  for (const w of masterWorkshopsRes.rows) {
+    const code = String(w.code || '').trim();
+    const name = String(w.name || '').trim();
+    if (code) masterWsNameMap.set(code.toLowerCase(), name || code);
+  }
+  masterWsNameMap.set('vật tư', 'Vật Tư (IQC)');
+  masterWsNameMap.set('gcn', 'GCN (Gia Công Ngoài)');
+  masterWsNameMap.set('lắp đặt', 'Lắp Đặt (SITE)');
+  masterWsNameMap.set('sqc_tp', 'SQC - Thành Phẩm');
+
+  const wsMap = new Map<string, { value: string; label: string; count: number }>();
+  for (const r of workshopsRes.rows) {
+    const val = String(r.val || '').trim();
+    if (!val) continue;
+    const key = val.toLowerCase();
+    const count = Number(r.c || 0);
+    const knownName = masterWsNameMap.get(key);
+    const label = knownName && knownName.toLowerCase() !== key ? `${knownName} (${val})` : val;
+    const existing = wsMap.get(key);
+    if (existing) {
+      existing.count += count;
+    } else {
+      wsMap.set(key, { value: val, label, count });
+    }
+  }
+  for (const w of masterWorkshopsRes.rows) {
+    const code = String(w.code || '').trim();
+    const name = String(w.name || '').trim();
+    if (!code) continue;
+    const key = code.toLowerCase();
+    if (!wsMap.has(key)) {
+      wsMap.set(key, { value: code, label: name ? `${name} (${code})` : code, count: 0 });
+    }
+  }
+  const workshops = Array.from(wsMap.values()).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, 'vi'));
+
+  const inspMap = new Map<string, { value: string; count: number }>();
+  for (const r of inspectorsRes.rows) {
+    const val = String(r.val || '').trim();
+    if (!val) continue;
+    const key = val.toLowerCase();
+    const count = Number(r.c || 0);
+    const existing = inspMap.get(key);
+    if (existing) {
+      existing.count += count;
+    } else {
+      inspMap.set(key, { value: val, count });
+    }
+  }
+  const inspectors = Array.from(inspMap.values()).sort((a, b) => a.value.localeCompare(b.value, 'vi'));
+
+  const projects = (projectsList || []).filter((p) => p.ma_ct && p.ma_ct.trim() !== '');
+  const types = Array.from(new Set<string>(typesRes.rows.map((r: any) => String(r.val || '').trim()).filter(Boolean))).sort();
+  const statuses = Array.from(new Set<string>(statusesRes.rows.map((r: any) => String(r.val || '').trim()).filter(Boolean))).sort();
+
+  const data = { stages, workshops, inspectors, projects, types, statuses };
+  cachedInspectionFilterOptions = { expiresAt: now + 60_000, data };
+  return data;
 }
 
 export async function getInspectionsList(filters: any = {}, page: number = 1, limit: number = 200): Promise<{ items: Inspection[], total: number }> {
@@ -2630,6 +2781,23 @@ export async function syncMissingInspectionsFromForms(): Promise<{ inserted: num
             AND TRIM(f.po_number) <> ''
         `);
         updated += updRes.rowCount || 0;
+      }
+
+      // Sync missing stage/sub_stage/so_luong_ipo from forms_* when summary column is empty
+      if (['forms_pqc', 'forms_step', 'forms_fsr', 'forms_fqc', 'forms_spr', 'forms_site'].includes(table)) {
+        const stUpdRes = await query(`
+          UPDATE ${SCHEMA}.inspections i
+          SET stage = COALESCE(NULLIF(BTRIM(i.stage), ''), NULLIF(BTRIM(f.stage), ''), i.stage),
+              sub_stage = COALESCE(NULLIF(BTRIM(i.sub_stage), ''), NULLIF(BTRIM(f.sub_stage), ''), i.sub_stage),
+              so_luong_ipo = COALESCE(i.so_luong_ipo, f.so_luong_ipo)
+          FROM ${SCHEMA}."${table}" f
+          WHERE i.id = f.id
+            AND f.deleted_at IS NULL
+            AND (i.stage IS NULL OR BTRIM(i.stage) = '')
+            AND f.stage IS NOT NULL
+            AND BTRIM(f.stage) <> ''
+        `).catch(() => ({ rowCount: 0 }));
+        updated += stUpdRes.rowCount || 0;
       }
     } catch (err) {
       console.warn(`syncMissingInspectionsFromForms warning (${table}):`, err);
@@ -4167,9 +4335,16 @@ export async function resolveTraceability(options: {
         date: baseInsp.date || undefined,
         createdAt: parseUnixSeconds(baseInsp.created_at ?? baseInsp.createdAt ?? baseInsp.date),
         score: baseInsp.score,
+        stage: baseInsp.stage || (baseInsp as any).inspectionStage || undefined,
+        subStage: baseInsp.subStage || (baseInsp as any).sub_stage || undefined,
         inspectedQuantity: baseInsp.inspectedQuantity,
         passedQuantity: baseInsp.passedQuantity,
         failedQuantity: baseInsp.failedQuantity,
+        ipoQuantity:
+          baseInsp.so_luong_ipo !== null && baseInsp.so_luong_ipo !== undefined
+            ? Number(baseInsp.so_luong_ipo)
+            : undefined,
+        unit: (baseInsp as any).dvt || undefined,
         summary: baseInsp.summary || undefined,
         matchReasons: Array.from(baseReasons),
         isCurrent: true,
@@ -4273,14 +4448,234 @@ export async function resolveTraceability(options: {
     matchedInspections.push(entry.item);
   }
 
-  matchedInspections.sort((a, b) => {
-    if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
-    const ta = a.createdAt || parseUnixSeconds(a.date) || 0;
-    const tb = b.createdAt || parseUnixSeconds(b.date) || 0;
-    return tb - ta;
-  });
-
   const matchedInspectionIds = matchedInspections.map((i) => i.id);
+
+  // Enrich stage/subStage/quantities from live inspections table & Read-Only IPO master table
+  const ipoLookupNorms = Array.from(
+    new Set([
+      ...Array.from(directIpo.normSet),
+      ...matchedInspections.flatMap((it) => [
+        normalizeTraceCode(it.maNhaMay),
+        normalizeTraceCode(it.headcode),
+      ]),
+    ])
+  ).filter((t) => t.length >= 3);
+
+  const hasCacheCols = await hasInspectionExportCacheColumns();
+  const cacheUnitCol = hasCacheCols ? ', export_unit' : '';
+
+  const [inspEnrichRes, ipoMasterRes] = await Promise.all([
+    matchedInspectionIds.length > 0
+      ? query(
+          `SELECT id, type, stage, sub_stage, so_luong_ipo,
+                  inspected_qty, passed_qty, failed_qty${cacheUnitCol}
+           FROM ${SCHEMA}.inspections
+           WHERE deleted_at IS NULL AND id = ANY($1)`,
+          [matchedInspectionIds]
+        ).catch((err) => {
+          console.warn('[Traceability] Inspections enrichment warning:', err?.message || err);
+          return { rows: [] as any[] };
+        })
+      : Promise.resolve({ rows: [] as any[] }),
+    ipoLookupNorms.length > 0
+      ? query(
+          `SELECT "ID_Factory_Order", "IPO_Number", "Quantity_IPO", "Base_Unit"
+           FROM ${SCHEMA}.ipo
+           WHERE UPPER(REGEXP_REPLACE(TRIM(COALESCE("ID_Factory_Order", '')), '[^a-zA-Z0-9]', '', 'g')) = ANY($1)
+              OR UPPER(REGEXP_REPLACE(TRIM(COALESCE("IPO_Number", '')), '[^a-zA-Z0-9]', '', 'g')) = ANY($1)
+           LIMIT 200`,
+          [ipoLookupNorms]
+        ).catch(() => ({ rows: [] as any[] }))
+      : Promise.resolve({ rows: [] as any[] }),
+  ]);
+
+  const enrichByInspId = new Map<string, any>();
+  for (const row of inspEnrichRes.rows) {
+    if (row?.id) enrichByInspId.set(String(row.id), row);
+  }
+
+  // First pass from summary `inspections` table, collect items still needing `forms_*` fallback
+  const groupedMissingFormIds = new Map<string, string[]>();
+  for (const item of matchedInspections) {
+    const er = enrichByInspId.get(item.id);
+    if (er) {
+      const resolvedStage = firstNonEmptyStr(item.stage, er.stage);
+      const resolvedSub = firstNonEmptyStr(item.subStage, er.sub_stage);
+      item.stage = resolvedStage || undefined;
+      item.subStage = resolvedSub || undefined;
+
+      if (er.inspected_qty !== null && er.inspected_qty !== undefined && (item.inspectedQuantity === undefined || item.inspectedQuantity === null)) {
+        item.inspectedQuantity = Number(er.inspected_qty);
+      }
+      if (er.passed_qty !== null && er.passed_qty !== undefined && (item.passedQuantity === undefined || item.passedQuantity === null)) {
+        item.passedQuantity = Number(er.passed_qty);
+      }
+      if (er.failed_qty !== null && er.failed_qty !== undefined && (item.failedQuantity === undefined || item.failedQuantity === null)) {
+        item.failedQuantity = Number(er.failed_qty);
+      }
+
+      const dbIpoQty = Math.max(0, parseQty(er.so_luong_ipo ?? item.ipoQuantity ?? 0));
+      if (dbIpoQty > 0 && !(item.ipoQuantity && item.ipoQuantity > 0)) {
+        item.ipoQuantity = dbIpoQty;
+      }
+      const dbUnit = firstNonEmptyStr(item.unit, er.export_unit);
+      if (dbUnit) item.unit = dbUnit;
+    }
+
+    const needsStageFallback = !item.stage || !String(item.stage).trim();
+    const needsUnitFallback = !item.unit || !String(item.unit).trim();
+    const needsIpoFallback = !(item.ipoQuantity && item.ipoQuantity > 0);
+    if ((needsStageFallback || needsUnitFallback || needsIpoFallback) && !item.isCurrent) {
+      const tbl = resolveExportFormTable(er?.type || item.type);
+      const arr = groupedMissingFormIds.get(tbl) || [];
+      arr.push(item.id);
+      groupedMissingFormIds.set(tbl, arr);
+    }
+  }
+
+  // Second pass: read fallback from authoritative forms_* tables & asynchronously heal summary table
+  if (groupedMissingFormIds.size > 0) {
+    const formFallbackById = await fetchFormExportMetadataSql(groupedMissingFormIds);
+    const idsToHeal: string[] = [];
+    const stagesToHeal: string[] = [];
+    const subStagesToHeal: string[] = [];
+    const unitsToHeal: string[] = [];
+    const iposToHeal: (number | null)[] = [];
+
+    for (const item of matchedInspections) {
+      const meta = formFallbackById.get(item.id);
+      if (!meta) continue;
+      const er = enrichByInspId.get(item.id);
+      const healedStage = firstNonEmptyStr(item.stage, meta.stage_out);
+      const healedSub = firstNonEmptyStr(item.subStage, meta.sub_stage_out);
+      const healedUnit = firstNonEmptyStr(item.unit, meta.dvt_out);
+      const formIpoQty = Math.max(0, parseQty(meta.so_luong_ipo ?? 0));
+
+      const changedSummary =
+        (healedStage && !firstNonEmptyStr(er?.stage)) ||
+        (healedSub && !firstNonEmptyStr(er?.sub_stage)) ||
+        (healedUnit && !firstNonEmptyStr(er?.export_unit)) ||
+        (formIpoQty > 0 && !(parseQty(er?.so_luong_ipo ?? 0) > 0));
+
+      if (healedStage) item.stage = healedStage;
+      if (healedSub) item.subStage = healedSub;
+      if (healedUnit) item.unit = healedUnit;
+      if (formIpoQty > 0 && !(item.ipoQuantity && item.ipoQuantity > 0)) {
+        item.ipoQuantity = formIpoQty;
+      }
+
+      if (changedSummary) {
+        idsToHeal.push(item.id);
+        stagesToHeal.push(healedStage || '');
+        subStagesToHeal.push(healedSub || '');
+        unitsToHeal.push(healedUnit || '');
+        iposToHeal.push(formIpoQty > 0 ? formIpoQty : null);
+      }
+    }
+
+    if (idsToHeal.length > 0 && idsToHeal.length <= 600) {
+      const unitSetClause = hasCacheCols
+        ? `, export_unit = COALESCE(NULLIF(BTRIM(i.export_unit), ''), NULLIF(v.eu, ''), i.export_unit)`
+        : '';
+      query(
+        `UPDATE ${SCHEMA}.inspections i
+         SET stage = COALESCE(NULLIF(BTRIM(i.stage), ''), NULLIF(v.st, ''), i.stage),
+             sub_stage = COALESCE(NULLIF(BTRIM(i.sub_stage), ''), NULLIF(v.sst, ''), i.sub_stage),
+             so_luong_ipo = COALESCE(i.so_luong_ipo, v.ipo)${unitSetClause}
+         FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::numeric[]) AS v(id, st, sst, eu, ipo)
+         WHERE i.id = v.id`,
+        [idsToHeal, stagesToHeal, subStagesToHeal, unitsToHeal, iposToHeal]
+      ).catch((err) => console.warn('[Traceability] Async stage backfill warning:', err?.message || err));
+    }
+  }
+
+  const ipoCatalogByNorm = new Map<string, { factoryOrderNorm: string; quantity: number; unit?: string }>();
+  for (const r of ipoMasterRes.rows) {
+    const qtyVal = Math.max(0, parseQty(r.Quantity_IPO));
+    const unitVal = String(r.Base_Unit || '').trim() || undefined;
+    const foNorm = normalizeTraceCode(r.ID_Factory_Order);
+    const ipoNumNorm = normalizeTraceCode(r.IPO_Number);
+    const primaryNorm = foNorm || ipoNumNorm;
+    if (!primaryNorm) continue;
+    for (const keyNorm of [foNorm, ipoNumNorm].filter((k) => k.length >= 3)) {
+      const existing = ipoCatalogByNorm.get(keyNorm);
+      if (!existing || qtyVal > existing.quantity) {
+        ipoCatalogByNorm.set(keyNorm, {
+          factoryOrderNorm: primaryNorm,
+          quantity: qtyVal,
+          unit: unitVal || existing?.unit,
+        });
+      }
+    }
+  }
+
+  // Resolve primary IPO quantity & unit across matched context
+  const distinctCatalogIpos = new Map<string, { quantity: number; unit?: string }>();
+  for (const norm of directIpo.normSet) {
+    const cat = ipoCatalogByNorm.get(norm);
+    if (cat && cat.quantity > 0) {
+      distinctCatalogIpos.set(cat.factoryOrderNorm, { quantity: cat.quantity, unit: cat.unit });
+    }
+  }
+
+  for (const item of matchedInspections) {
+    const foNorm = normalizeTraceCode(item.maNhaMay) || normalizeTraceCode(item.headcode);
+    const catMatch = foNorm ? ipoCatalogByNorm.get(foNorm) : undefined;
+    if (catMatch) {
+      if (catMatch.quantity > 0) {
+        item.ipoQuantity = catMatch.quantity;
+        distinctCatalogIpos.set(catMatch.factoryOrderNorm, {
+          quantity: catMatch.quantity,
+          unit: catMatch.unit || item.unit,
+        });
+      }
+      if (catMatch.unit) {
+        item.unit = item.unit || catMatch.unit;
+      }
+    }
+
+    const stageInfo = resolveTraceStageInfo(item.type, item.stage, item.subStage);
+    item.stageCode = stageInfo.stageCode;
+    item.stageKey = stageInfo.stageKey;
+    item.stageLabel = stageInfo.stageLabel;
+    item.stageOrder = stageInfo.stageOrder;
+  }
+
+  let bundleMainIpoQty = 0;
+  let bundleMainUnit: string | undefined;
+  if (distinctCatalogIpos.size > 0) {
+    bundleMainIpoQty = roundQty(
+      sumQty(Array.from(distinctCatalogIpos.values()).map((v) => v.quantity))
+    );
+    bundleMainUnit = Array.from(distinctCatalogIpos.values()).find((v) => v.unit)?.unit;
+  } else {
+    const maxItemIpo = matchedInspections.reduce(
+      (max, it) => Math.max(max, Math.max(0, parseQty(it.ipoQuantity))),
+      0
+    );
+    bundleMainIpoQty = roundQty(maxItemIpo);
+    bundleMainUnit = matchedInspections.find((it) => it.unit)?.unit;
+  }
+
+  for (const item of matchedInspections) {
+    if (!(item.ipoQuantity && item.ipoQuantity > 0) && bundleMainIpoQty > 0) {
+      item.ipoQuantity = bundleMainIpoQty;
+    }
+    if (!item.unit && bundleMainUnit) {
+      item.unit = bundleMainUnit;
+    }
+  }
+
+  // Sort strictly ascending along production workflow: IQC/SQC -> P01..P22 -> FQC/SPR -> FSR/SITE, then by inspection date
+  matchedInspections.sort((a, b) => {
+    const oa = a.stageOrder ?? 9000;
+    const ob = b.stageOrder ?? 9000;
+    if (oa !== ob) return oa - ob;
+    const da = resolveTraceDayInfo(a.date, a.createdAt)?.sortTs ?? a.createdAt ?? parseUnixSeconds(a.date) ?? 0;
+    const db = resolveTraceDayInfo(b.date, b.createdAt)?.sortTs ?? b.createdAt ?? parseUnixSeconds(b.date) ?? 0;
+    if (da !== db) return da - db;
+    return String(a.id).localeCompare(String(b.id));
+  });
   const baseBookingIds = Array.from(
     new Set(
       Array.from(groupedById.values())
@@ -4422,6 +4817,195 @@ export async function resolveTraceability(options: {
     });
   }
 
+  // Compute per-stage IPO-capped progress (sum valid statuses [PENDING..LOCKED], exclude DRAFT/REJECTED/FAILED)
+  type StageBucket = {
+    stageKey: string;
+    stageCode?: string;
+    pNumber?: number;
+    stageLabel: string;
+    stageOrder: number;
+    isFactoryPStage: boolean;
+    items: TraceabilityInspectionItem[];
+  };
+  const stageBuckets = new Map<string, StageBucket>();
+  for (const insp of matchedInspections) {
+    const sInfo = resolveTraceStageInfo(insp.type, insp.stage, insp.subStage);
+    const key = insp.stageKey || sInfo.stageKey;
+    const candidateLabel =
+      sInfo.pNumber !== undefined && insp.stage
+        ? String(insp.stage).trim()
+        : insp.stageLabel || sInfo.stageLabel;
+    let bucket = stageBuckets.get(key);
+    if (!bucket) {
+      bucket = {
+        stageKey: key,
+        stageCode: insp.stageCode || sInfo.stageCode,
+        pNumber: sInfo.pNumber,
+        stageLabel: candidateLabel,
+        stageOrder: insp.stageOrder ?? sInfo.stageOrder,
+        isFactoryPStage: sInfo.isFactoryPStage,
+        items: [],
+      };
+      stageBuckets.set(key, bucket);
+    } else if (
+      sInfo.pNumber !== undefined &&
+      String(insp.type || '').toUpperCase() === 'PQC' &&
+      !String(insp.subStage || '').trim()
+    ) {
+      // Prefer clean PQC stage heading (without STEP sub-stage suffix like "(Lót 1)")
+      bucket.stageLabel = String(insp.stage || candidateLabel).trim();
+    } else if (!bucket.stageLabel && candidateLabel) {
+      bucket.stageLabel = candidateLabel;
+    }
+    bucket.items.push(insp);
+  }
+
+  const stageProgress: TraceabilityStageProgress[] = [];
+  for (const bucket of stageBuckets.values()) {
+    const statusValidItems = bucket.items.filter((it) => isTraceabilityQtyValidStatus(it.status));
+    // Tại công đoạn P trong nhà máy, chỉ cộng sản lượng từ phiếu PQC (FSR/STEP vẫn giữ để tham chiếu)
+    const qtyEligibleValidItems = statusValidItems.filter((it) =>
+      isTraceabilityPStageQtyEligible(it.type, bucket.isFactoryPStage)
+    );
+    const auxiliaryValidItems = statusValidItems.filter(
+      (it) => !isTraceabilityPStageQtyEligible(it.type, bucket.isFactoryPStage)
+    );
+
+    const totalCount = bucket.items.length;
+    const validCount = qtyEligibleValidItems.length;
+    const auxiliaryCount = auxiliaryValidItems.length;
+    const fsrCount = auxiliaryValidItems.filter(
+      (it) => String(it.type || '').toUpperCase() === 'FSR'
+    ).length;
+    const stepCount = auxiliaryValidItems.filter(
+      (it) => String(it.type || '').toUpperCase() === 'STEP'
+    ).length;
+    const excludedCount = bucket.items.filter((it) => !isTraceabilityQtyValidStatus(it.status)).length;
+
+    // Group eligible valid items by IPO key inside this stage so multi-IPO chains cap per IPO
+    const byIpo = new Map<string, TraceabilityInspectionItem[]>();
+    for (const it of qtyEligibleValidItems) {
+      const ipoKey =
+        normalizeTraceCode(it.maNhaMay) || normalizeTraceCode(it.headcode) || '__DEFAULT_IPO__';
+      const arr = byIpo.get(ipoKey);
+      if (arr) arr.push(it);
+      else byIpo.set(ipoKey, [it]);
+    }
+
+    let rawCheckedSum = 0;
+    let rawPassedSum = 0;
+    let cappedCheckedSum = 0;
+    let cappedPassedSum = 0;
+    let stageIpoSum = 0;
+
+    if (byIpo.size > 0) {
+      for (const subItems of byIpo.values()) {
+        const subRawChecked = sumQty(subItems.map((x) => Math.max(0, parseQty(x.inspectedQuantity))));
+        const subRawPassed = sumQty(subItems.map((x) => Math.max(0, parseQty(x.passedQuantity))));
+        const subIpo = Math.max(
+          0,
+          parseQty(subItems.find((x) => (x.ipoQuantity ?? 0) > 0)?.ipoQuantity ?? bundleMainIpoQty)
+        );
+        const subCappedChecked = subIpo > 0 ? Math.min(subRawChecked, subIpo) : subRawChecked;
+        const subCappedPassed =
+          subIpo > 0
+            ? Math.min(subRawPassed, subIpo, subCappedChecked)
+            : Math.min(subRawPassed, subCappedChecked);
+
+        rawCheckedSum = roundQty(rawCheckedSum + subRawChecked);
+        rawPassedSum = roundQty(rawPassedSum + subRawPassed);
+        cappedCheckedSum = roundQty(cappedCheckedSum + subCappedChecked);
+        cappedPassedSum = roundQty(cappedPassedSum + subCappedPassed);
+        stageIpoSum = roundQty(stageIpoSum + subIpo);
+      }
+    } else {
+      stageIpoSum = bundleMainIpoQty;
+    }
+
+    const stageUnit =
+      bucket.items.find((it) => it.unit)?.unit || bundleMainUnit || undefined;
+    const isCapped =
+      (stageIpoSum > 0 &&
+        (isQtyGreater(rawCheckedSum, stageIpoSum) || isQtyGreater(rawPassedSum, stageIpoSum))) ||
+      isQtyGreater(rawPassedSum, cappedCheckedSum);
+
+    // Date range from valid (non-DRAFT / non-REJECTED) tickets in this stage
+    let firstDayKey: string | undefined;
+    let lastDayKey: string | undefined;
+    let firstDate: string | undefined;
+    let lastDate: string | undefined;
+    for (const it of statusValidItems) {
+      const dInfo = resolveTraceDayInfo(it.date, it.createdAt);
+      if (!dInfo) continue;
+      if (!firstDayKey || dInfo.dayKey < firstDayKey) {
+        firstDayKey = dInfo.dayKey;
+        firstDate = dInfo.displayDate;
+      }
+      if (!lastDayKey || dInfo.dayKey > lastDayKey) {
+        lastDayKey = dInfo.dayKey;
+        lastDate = dInfo.displayDate;
+      }
+    }
+
+    stageProgress.push({
+      stageKey: bucket.stageKey,
+      stageCode: bucket.stageCode,
+      pNumber: bucket.pNumber,
+      stageLabel: bucket.stageLabel,
+      stageOrder: bucket.stageOrder,
+      isFactoryPStage: bucket.isFactoryPStage,
+      totalCount,
+      validCount,
+      excludedCount,
+      auxiliaryCount,
+      fsrCount,
+      stepCount,
+      ipoQuantity: stageIpoSum,
+      unit: stageUnit,
+      rawCheckedQuantity: rawCheckedSum,
+      rawPassedQuantity: rawPassedSum,
+      checkedQuantity: cappedCheckedSum,
+      passedQuantity: cappedPassedSum,
+      isCapped,
+      firstDate,
+      lastDate,
+      firstDayKey,
+      lastDayKey,
+    });
+  }
+
+  stageProgress.sort((a, b) => {
+    if (a.stageOrder !== b.stageOrder) return a.stageOrder - b.stageOrder;
+    return a.stageLabel.localeCompare(b.stageLabel, 'vi');
+  });
+
+  const stageSequenceWarnings: TraceabilityStageSequenceWarning[] =
+    detectStageSequenceWarnings(stageProgress);
+  if (stageSequenceWarnings.length > 0) {
+    const flaggedKeys = new Set<string>();
+    for (const w of stageSequenceWarnings) {
+      flaggedKeys.add(w.prevStageKey);
+      flaggedKeys.add(w.nextStageKey);
+    }
+    for (const sp of stageProgress) {
+      if (flaggedKeys.has(sp.stageKey)) {
+        sp.hasSequenceWarning = true;
+      }
+    }
+  }
+
+  // Select representative factory-end stage for overall summary: P22 first, else highest Pxx with PQC validCount > 0, else highest valid non-P stage
+  const validStageProgress = stageProgress.filter((s) => s.validCount > 0);
+  const p22Stage = validStageProgress.find((s) => s.stageCode === 'P22' || s.pNumber === 22);
+  const highestPStage = validStageProgress
+    .filter((s) => s.isFactoryPStage && typeof s.pNumber === 'number')
+    .sort((a, b) => (b.pNumber || 0) - (a.pNumber || 0))[0];
+  const repStage =
+    p22Stage || highestPStage || validStageProgress[validStageProgress.length - 1];
+
+  const summaryIpoQty = repStage?.ipoQuantity || bundleMainIpoQty || 0;
+  const summaryUnit = repStage?.unit || bundleMainUnit || undefined;
+
   // Compute summary metrics
   let passedInspections = 0;
   let failedInspections = 0;
@@ -4464,7 +5048,18 @@ export async function resolveTraceability(options: {
       openNcrs,
       closedNcrs,
       totalBookings: matchedBookings.length,
+      ipoQuantity: summaryIpoQty,
+      unit: summaryUnit,
+      totalCheckedQuantity: repStage ? repStage.checkedQuantity : 0,
+      totalPassedQuantity: repStage ? repStage.passedQuantity : 0,
+      rawTotalCheckedQuantity: repStage ? repStage.rawCheckedQuantity : 0,
+      rawTotalPassedQuantity: repStage ? repStage.rawPassedQuantity : 0,
+      isSummaryCapped: Boolean(repStage?.isCapped),
+      summaryStageKey: repStage?.stageKey,
+      summaryStageLabel: repStage?.stageLabel,
     },
+    stageProgress,
+    stageSequenceWarnings,
     inspections: matchedInspections,
     ncrs: matchedNcrs,
     bookings: matchedBookings,
