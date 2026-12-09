@@ -234,6 +234,7 @@ export const InspectionDetailSQC_VT: React.FC<InspectionDetailProps> = ({
               </div>
           </div>
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <button onClick={handleExportPDF} className="min-w-[44px] min-h-[44px] lg:min-w-[38px] lg:min-h-[38px] flex items-center justify-center text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 rounded-xl active:scale-90 transition-all shadow-sm" type="button" title="Xuất PDF" aria-label="Xuất PDF"><Download className="w-4 h-4"/></button>
               {canModify && <button type="button" onClick={() => onEdit(inspection.id)} className="min-w-[44px] min-h-[44px] lg:min-w-[38px] lg:min-h-[38px] flex items-center justify-center text-blue-600 dark:text-blue-400 bg-blue-50/70 dark:bg-slate-800 hover:bg-blue-100 dark:hover:bg-slate-700 border border-blue-200/70 dark:border-slate-700 rounded-xl transition-all" title="Chỉnh sửa" aria-label="Chỉnh sửa"><Edit3 className="w-4 h-4" /></button>}
               {canModify && <button type="button" onClick={() => onDelete(inspection.id)} className="min-w-[44px] min-h-[44px] lg:min-w-[38px] lg:min-h-[38px] flex items-center justify-center text-red-600 dark:text-red-400 bg-red-50/70 dark:bg-red-900/20 hover:bg-red-100 dark:hover:bg-red-900/40 border border-red-200/70 dark:border-red-800/50 rounded-xl transition-all" title="Xóa" aria-label="Xóa"><Trash2 className="w-4 h-4" /></button>}
           </div>
