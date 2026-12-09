@@ -1,8 +1,8 @@
 import { getProxyImageUrl } from '../src/utils';
 
 import React, { useState, useRef, useEffect } from 'react';
-import html2pdf from 'html2pdf.js';
 import { Inspection, InspectionStatus, User, Workshop, CheckStatus, canUserModifyInspection, NCRComment } from '../types';
+import { PdfExportModal } from '../src/components/PdfExportModal';
 import { ArrowLeft, Box, Edit3, Trash2, ShieldCheck, ScanEye, CheckCircle2, AlertOctagon, X, Loader2, Eraser, Calendar, Image as ImageIcon, Maximize2, Download } from 'lucide-react';
 import { ImageEditorModal } from './ImageEditorModal';
 
@@ -40,6 +40,7 @@ export const InspectionDetailFQC: React.FC<InspectionDetailProps> = ({ inspectio
   const canModify = !user.role?.includes('GUEST') && canUserModifyInspection(inspection, user);
   const isGuest = user.role === 'GUEST';
   const [lightboxState, setLightboxState] = useState<{ images: string[]; index: number; context?: string } | null>(null);
+  const [showPdfModal, setShowPdfModal] = useState(false);
   const pdfContainerRef = useRef<HTMLDivElement>(null);
 
   const [newComment, setNewComment] = useState('');
@@ -96,26 +97,8 @@ export const InspectionDetailFQC: React.FC<InspectionDetailProps> = ({ inspectio
       setLightboxState({ images: commentAttachments, index: idx, context: 'PENDING_COMMENT' });
   };
 
-  const handleExportPDF = async () => {
-      if (!pdfContainerRef.current) return;
-      try {
-          
-          const dateParts = inspection.date.split('/');
-          const dateStr = dateParts.length === 3 ? `${dateParts[0]}${dateParts[1]}${dateParts[2]}` : inspection.date.replace(/\//g, '');
-          const filename = `FQC_report_${inspection.ma_ct || 'NA'}_${inspection.headcode || inspection.ma_nha_may || 'NA'}_${dateStr}.pdf`;
-
-          const opt = {
-            margin:       0.2,
-            filename:     filename,
-            image:        { type: 'jpeg' as const, quality: 0.98 },
-            html2canvas:  { scale: 2, useCORS: true, letterRendering: true },
-            jsPDF:        { unit: 'in', format: 'a4', orientation: 'portrait' as const }
-          };
-          html2pdf().set(opt).from(pdfContainerRef.current).save();
-      } catch (err: any) {
-          console.error(err);
-          alert('Không thể xuất PDF: ' + err.message);
-      }
+  const handleExportPDF = () => {
+      setShowPdfModal(true);
   };
 
   return (
@@ -274,6 +257,15 @@ export const InspectionDetailFQC: React.FC<InspectionDetailProps> = ({ inspectio
               readOnly={lightboxState.context !== 'PENDING_COMMENT'} 
           />
       )}
+
+      <PdfExportModal
+        open={showPdfModal}
+        onClose={() => setShowPdfModal(false)}
+        mode="inspection"
+        inspection={inspection}
+        user={user}
+        qrCodeUrl={qrCodeUrl}
+      />
     </div>
   );
 };

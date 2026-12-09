@@ -1,9 +1,9 @@
 import { getProxyImageUrl } from '../src/utils';
 
 import React, { useState, useRef, useEffect } from 'react';
-import html2pdf from 'html2pdf.js';
 import QRCode from 'qrcode';
 import { Inspection, InspectionStatus, CheckStatus, User, NCRComment, Workshop, NCR, canUserModifyInspection } from '../types';
+import { PdfExportModal } from '../src/components/PdfExportModal';
 import { 
   ArrowLeft, Calendar, User as UserIcon, Building2, Box, FileText, 
   CheckCircle2, Clock, Trash2, Edit3, X, Maximize2, ShieldCheck,
@@ -38,6 +38,7 @@ export const InspectionDetailFRS: React.FC<InspectionDetailProps> = ({ inspectio
   const commentCameraRef = useRef<HTMLInputElement>(null);
   const pdfRef = useRef<HTMLDivElement>(null);
   const [qrCodeUrl, setQrCodeUrl] = useState<string>('');
+  const [showPdfModal, setShowPdfModal] = useState(false);
 
   useEffect(() => {
     const generateQR = async () => {
@@ -59,24 +60,8 @@ export const InspectionDetailFRS: React.FC<InspectionDetailProps> = ({ inspectio
   const canModify = !isGuest && canUserModifyInspection(inspection, user);
   const items = inspection.items || [];
 
-  const handleExportPDF = async () => {
-    if (!pdfRef.current) return;
-    try {
-      const dateParts = (inspection.date || '').split('/');
-      const dateStr = dateParts.length === 3 ? `${dateParts[0]}${dateParts[1]}${dateParts[2]}` : (inspection.date || '').replace(/\//g, '');
-      const filename = `FSR_report_${inspection.ma_ct || 'NA'}_${inspection.headcode || inspection.ma_nha_may || 'NA'}_${dateStr}.pdf`;
-      const opt = {
-        margin: 0.2,
-        filename,
-        image: { type: 'jpeg' as const, quality: 0.98 },
-        html2canvas: { scale: 2, useCORS: true, letterRendering: true },
-        jsPDF: { unit: 'in', format: 'a4', orientation: 'portrait' as const },
-      };
-      html2pdf().set(opt).from(pdfRef.current).save();
-    } catch (err: any) {
-      console.error(err);
-      alert('Không thể xuất PDF: ' + err.message);
-    }
+  const handleExportPDF = () => {
+    setShowPdfModal(true);
   };
 
   const handlePostComment = async () => {
@@ -264,6 +249,15 @@ export const InspectionDetailFRS: React.FC<InspectionDetailProps> = ({ inspectio
               readOnly={lightboxState.context !== 'PENDING_COMMENT'} 
           />
       )}
+
+      <PdfExportModal
+        open={showPdfModal}
+        onClose={() => setShowPdfModal(false)}
+        mode="inspection"
+        inspection={inspection}
+        user={user}
+        qrCodeUrl={qrCodeUrl}
+      />
     </div>
   );
 };

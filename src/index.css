@@ -72,4 +72,53 @@
   .no-print {
     display: none !important;
   }
+
+  body.iso-printing-active > *:not(.iso-print-portal) {
+    display: none !important;
+  }
+
+  body.iso-printing-active .iso-print-portal,
+  body.iso-printing-active .iso-print-portal * {
+    visibility: visible !important;
+  }
+
+  body.iso-printing-active .iso-print-portal {
+    position: static !important;
+    inset: auto !important;
+    width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  body.iso-printing-active .iso-print-scroll {
+    overflow: visible !important;
+    height: auto !important;
+    max-height: none !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+
+  body.iso-printing-active .iso-print-paper {
+    width: 100% !important;
+    max-width: none !important;
+    box-shadow: none !important;
+    border: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    transform: none !important;
+  }
 }
+
+@page {
+  size: A4 portrait;
+  margin: 10mm;
+}
+
+.iso-avoid-break {
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+

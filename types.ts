@@ -599,6 +599,7 @@ export interface Inspection {
     description?: string;
     source?: 'NCR_TABLE' | 'EMBEDDED';
   }>;
+  linkedNcrs?: NCR[];
 }
 
 export type ApprovalStageFilter = '' | 'WAIT_MINE' | 'WAIT_L1' | 'WAIT_L2';

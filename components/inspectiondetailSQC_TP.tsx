@@ -1,7 +1,6 @@
 import { getProxyImageUrl } from '../src/utils';
 
 import React, { useState, useRef, useEffect, useMemo } from 'react';
-import html2pdf from 'html2pdf.js';
 import { format as formatDateFns, isValid } from 'date-fns';
 import { Inspection, InspectionStatus, CheckStatus, User, NCRComment, Workshop, NCR, canUserModifyInspection } from '../types';
 import { 
@@ -19,6 +18,7 @@ import { NCRDetail } from './NCRDetail';
 import { ProxyImage } from '../src/components/ProxyImage';
 import { LinkedBookingsBadgeBar } from './LinkedBookingsBadgeBar';
 import { BookingReferenceDocsCard } from './BookingReferenceDocsCard';
+import { PdfExportModal } from '../src/components/PdfExportModal';
 
 interface InspectionDetailProps {
   inspection: Inspection;
@@ -45,6 +45,7 @@ export const InspectionDetailSQC_TP: React.FC<InspectionDetailProps> = ({
   const [expandedMaterial, setExpandedMaterial] = useState<string | null>(null);
   const [lightboxState, setLightboxState] = useState<{ images: string[]; index: number; context?: string } | null>(null);
   const [qrCodeUrl, setQrCodeUrl] = useState<string>('');
+  const [showPdfModal, setShowPdfModal] = useState(false);
 
   useEffect(() => {
     const generateQR = async () => {
@@ -69,25 +70,8 @@ export const InspectionDetailSQC_TP: React.FC<InspectionDetailProps> = ({
   const isGuest = user.role === 'GUEST';
   const canModify = !isGuest && canUserModifyInspection(inspection, user);
 
-  const handleExportPDF = async () => {
-      if (!pdfContainerRef.current) return;
-      try {
-          const dateParts = inspection.date.split('/');
-          const dateStr = dateParts.length === 3 ? `${dateParts[0]}${dateParts[1]}${dateParts[2]}` : inspection.date.replace(/\//g, '');
-          const filename = `SQC_TP_report_${inspection.ma_ct || 'NA'}_${inspection.headcode || inspection.ma_nha_may || 'NA'}_${dateStr}.pdf`;
-
-          const opt = {
-            margin:       0.2,
-            filename:     filename,
-            image:        { type: 'jpeg' as const, quality: 0.98 },
-            html2canvas:  { scale: 2, useCORS: true, letterRendering: true },
-            jsPDF:        { unit: 'in', format: 'a4', orientation: 'portrait' as const }
-          };
-          html2pdf().set(opt).from(pdfContainerRef.current).save();
-      } catch (err: any) {
-          console.error(err);
-          alert('Không thể xuất PDF: ' + err.message);
-      }
+  const handleExportPDF = () => {
+      setShowPdfModal(true);
   };
 
   // --- STATISTICS CALCULATIONS ---
@@ -514,6 +498,14 @@ export const InspectionDetailSQC_TP: React.FC<InspectionDetailProps> = ({
       )}
       <input type="file" ref={commentFileRef} className="hidden" multiple accept="image/*" onChange={handleImageUpload} />
       <input type="file" ref={commentCameraRef} className="hidden" capture="environment" accept="image/*" onChange={handleImageUpload} />
+      <PdfExportModal
+        open={showPdfModal}
+        onClose={() => setShowPdfModal(false)}
+        mode="inspection"
+        inspection={inspection}
+        user={user}
+        qrCodeUrl={qrCodeUrl}
+      />
     </div>
   );
 };

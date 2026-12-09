@@ -7,13 +7,14 @@ import {
     Send, Loader2, BrainCircuit, Maximize2, Plus, 
     X, FileText, Image as ImageIcon, Save, Sparkles, BookOpen,
     ChevronDown, Filter, RefreshCw, ShieldCheck, PenTool, AlertOctagon,
-    Edit3, Search
+    Edit3, Search, Download
 } from 'lucide-react';
 import { ImageEditorModal } from './ImageEditorModal';
 import { fetchDefectLibrary, saveNcrMapped, uploadQMSImage, createNotification, fetchUsers, fetchRoles } from '../services/apiService';
 import { generateNCRSuggestions } from '../services/geminiService';
 import { getProxyImageUrl } from '../src/utils';
 import { Combobox, ConfirmDialog } from '../src/components/qms';
+import { PdfExportModal } from '../src/components/PdfExportModal';
 
 interface NCRDetailProps {
   ncr: NCR;
@@ -40,6 +41,7 @@ export const NCRDetail: React.FC<NCRDetailProps> = ({ ncr: initialNcr, user, onB
 
   const [lightboxState, setLightboxState] = useState<{ images: string[]; index: number; context?: string } | null>(null);
   const [showCloseConfirm, setShowCloseConfirm] = useState(false);
+  const [showPdfModal, setShowPdfModal] = useState(false);
 
   const commentFileRef = useRef<HTMLInputElement>(null);
   const commentCameraRef = useRef<HTMLInputElement>(null);
@@ -541,6 +543,16 @@ export const NCRDetail: React.FC<NCRDetailProps> = ({ ncr: initialNcr, user, onB
               </div>
           </div>
           <div className="flex-1 min-w-0 flex items-center justify-end gap-2 overflow-x-auto no-scrollbar">
+              <button
+                type="button"
+                onClick={() => setShowPdfModal(true)}
+                className="shrink-0 flex items-center justify-center min-w-[44px] min-h-[44px] lg:min-w-0 lg:min-h-[38px] md:w-auto md:px-3 lg:px-4 py-2 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 rounded-xl text-[10px] font-black uppercase border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 transition-all active:scale-95 shadow-sm"
+                title="Xuất PDF báo cáo NCR"
+                aria-label="Xuất PDF"
+              >
+                  <Download className="w-4 h-4" />
+                  <span className="hidden md:inline ml-2">Xuất PDF</span>
+              </button>
               <button 
                 onClick={() => onViewInspection(ncr.inspection_id || '')}
                 className="shrink-0 flex items-center justify-center min-w-[44px] min-h-[44px] lg:min-w-0 lg:min-h-[38px] md:w-auto md:px-3 lg:px-4 py-2 bg-indigo-50 text-indigo-600 rounded-xl text-[10px] font-black uppercase border border-indigo-100 hover:bg-indigo-600 hover:text-white transition-all active:scale-95 shadow-sm"
@@ -829,6 +841,13 @@ export const NCRDetail: React.FC<NCRDetailProps> = ({ ncr: initialNcr, user, onB
         confirmLabel="Đóng NCR"
         onConfirm={confirmCloseNcr}
         onCancel={() => setShowCloseConfirm(false)}
+      />
+      <PdfExportModal
+        open={showPdfModal}
+        onClose={() => setShowPdfModal(false)}
+        mode="ncr"
+        ncr={formData}
+        user={user}
       />
     </div>
   );

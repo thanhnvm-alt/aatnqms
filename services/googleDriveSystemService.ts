@@ -1,4 +1,4 @@
-import { google } from 'googleapis';
+import { drive as createDriveClient, auth as googleAuth } from 'googleapis/build/src/apis/drive/index.js';
 import { Readable } from 'stream';
 import path from 'path';
 
@@ -84,7 +84,7 @@ function getSystemOAuth2Client() {
   const env = readDriveEnv();
   const fingerprint = `${env.clientId}:${env.redirectUri}:${env.refreshToken.slice(-8)}`;
   if (!cachedOAuthClient || cachedOAuthKey !== fingerprint) {
-    const oauth2Client = new google.auth.OAuth2(
+    const oauth2Client = new googleAuth.OAuth2(
       env.clientId,
       env.clientSecret,
       env.redirectUri
@@ -507,7 +507,7 @@ export async function uploadBufferToSystemDrive(params: {
 }): Promise<DriveUploadResult> {
   assertSystemDriveConfigured();
   const authClient = getSystemOAuth2Client();
-  const drive = google.drive({ version: 'v3', auth: authClient });
+  const drive = createDriveClient({ version: 'v3', auth: authClient });
   return uploadBufferWithDriveClient(drive, params);
 }
 

@@ -3176,10 +3176,23 @@ export async function getPublicInspectionShareById(id: string): Promise<Inspecti
   const insp = await getInspectionById(id);
   if (!insp) return null;
   if (String(insp.status || '').toUpperCase() === 'DELETED') return null;
+
+  let linkedNcrs: NCR[] = [];
+  try {
+    const res = await getNcrs({ inspectionId: insp.id }, 1, 100);
+    linkedNcrs = (res.items || []).map((ncrItem) => ({
+      ...ncrItem,
+      comments: [],
+    }));
+  } catch (err: any) {
+    console.warn('getPublicInspectionShareById linkedNcrs warning:', err?.message);
+  }
+
   // Return sanitized read-only inspection view for QR public verification (strip internal discussion comments)
   return {
     ...insp,
     comments: [],
+    linkedNcrs,
   };
 }
 
@@ -6304,6 +6317,12 @@ function mapNcrRow(row: any): NCR {
 export async function getNcrs(filters: any = {}, page: number = 1, limit: number = 50): Promise<{ items: NCR[]; total: number }> {
   let where = `WHERE n.deleted_at IS NULL AND (i.id IS NULL OR i.deleted_at IS NULL)`;
   const args: any[] = [];
+
+  const inspectionId = String(filters.inspectionId || filters.inspection_id || '').trim();
+  if (inspectionId) {
+    args.push(inspectionId);
+    where += ` AND n.inspection_id = $${args.length}`;
+  }
 
   const statuses = splitCsvParam(filters.status).map((s) => s.toUpperCase());
   if (statuses.length > 0) {

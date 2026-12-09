@@ -6,9 +6,9 @@
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node server.ts",
-    "build": "vite build",
+    "build": "NODE_OPTIONS=--max-old-space-size=1024 vite build",
     "preview": "vite preview",
-    "lint": "tsc --noEmit",
+    "lint": "NODE_OPTIONS=--max-old-space-size=1024 tsc --noEmit",
     "deploy": "npm run build && wrangler deploy",
     "test:db": "node test-connection.js",
     "clean-drive": "tsx scripts/clean-duplicate-drive-folders.ts --execute"
