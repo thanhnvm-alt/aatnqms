@@ -18,7 +18,8 @@ import { QCAssignmentModal } from './QCAssignmentModal';
 import { formatBookingPoSummary } from '../src/utils/poTokens.js';
 import { Combobox, ComboboxOption } from '../src/components/qms';
 import { formatUnixToGmt7Ymd } from '../src/utils/bookingDocuments.js';
-import { Calendar, ChevronRight, RefreshCw, AlertCircle, RotateCcw, CheckCircle2, Loader2 } from 'lucide-react';
+import { isSqcAatnFactoryMode, resolveSqcAatnWorkshopLabel } from '../src/utils/sqcLocation.js';
+import { Calendar, ChevronRight, RefreshCw, AlertCircle, RotateCcw, CheckCircle2, Loader2, Factory } from 'lucide-react';
 
 interface LinkedBookingsBadgeBarProps {
   inspection: Inspection;
@@ -324,9 +325,23 @@ export const LinkedBookingsBadgeBar: React.FC<LinkedBookingsBadgeBarProps> = ({
             <span>{error}</span>
           </div>
         ) : bookings.length === 0 ? (
-          <div className="text-xs text-slate-500 dark:text-slate-400">
-            Chưa tìm thấy lịch Book QC nào khớp PO / PR của phiếu này.
-          </div>
+          isSqcAatnFactoryMode(inspection) && !inspection.booking_code ? (
+            <div className="flex items-start gap-2.5 px-3 py-2.5 rounded-lg bg-teal-50 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800/60 text-xs text-teal-800 dark:text-teal-200">
+              <Factory className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <p className="font-bold">Nghiệm thu tại nhà máy AATN (Không qua Book QC)</p>
+                {resolveSqcAatnWorkshopLabel(inspection) && (
+                  <p className="text-[11px] text-teal-700 dark:text-teal-300">
+                    Xưởng / Kho tiếp nhận: <span className="font-semibold">{resolveSqcAatnWorkshopLabel(inspection)}</span>
+                  </p>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="text-xs text-slate-500 dark:text-slate-400">
+              Chưa tìm thấy lịch Book QC nào khớp PO / PR của phiếu này.
+            </div>
+          )
         ) : (
           <div className="flex flex-col gap-2">
             {bookings.map((bk) => {

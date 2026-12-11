@@ -538,6 +538,8 @@ export interface Inspection {
   score?: number;
   booking_id?: string;
   booking_code?: string;
+  inspectionLocationType?: 'BOOKING' | 'AATN_FACTORY';
+  aatnWorkshop?: string;
   created_at?: number;
   createdAt?: string | number;
   updatedAt?: string | number;

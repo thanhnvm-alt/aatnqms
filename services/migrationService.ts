@@ -515,6 +515,12 @@ export async function runMigrations() {
     await addColumn('inspections', 'sub_stage', 'TEXT');
     await addColumn('inspections', 'export_summary', 'TEXT');
     await addColumn('inspections', 'export_unit', 'TEXT');
+    await addColumn('inspections', 'inspection_location_type', 'TEXT');
+    await addColumn('inspections', 'aatn_workshop', 'TEXT');
+    await addColumn('forms_sqc_btp', 'inspection_location_type', 'TEXT');
+    await addColumn('forms_sqc_btp', 'aatn_workshop', 'TEXT');
+    await addColumn('forms_sqc_tp', 'inspection_location_type', 'TEXT');
+    await addColumn('forms_sqc_tp', 'aatn_workshop', 'TEXT');
 
     // Create highly optimized indices for inspections table to speed up dashboard reporting & fast M05 export
     try {

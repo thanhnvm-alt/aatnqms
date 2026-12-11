@@ -618,14 +618,16 @@ const App = () => {
   };
 
   const handleSaveInspection = async (newInspection: Inspection) => { 
+      const isAatnMode = (newInspection as any)?.inspectionLocationType === 'AATN_FACTORY';
       const hasExplicitBookingId = Object.prototype.hasOwnProperty.call(newInspection, 'booking_id');
       const hasExplicitBookingCode = Object.prototype.hasOwnProperty.call(newInspection, 'booking_code');
-      const fallbackBookingId = !activeInspection && !hasExplicitBookingId ? (initialFormState as any)?.booking_id : undefined;
-      const fallbackBookingCode = !activeInspection && !hasExplicitBookingCode ? (initialFormState as any)?.booking_code : undefined;
+      const fallbackBookingId = !isAatnMode && !activeInspection && !hasExplicitBookingId ? (initialFormState as any)?.booking_id : undefined;
+      const fallbackBookingCode = !isAatnMode && !activeInspection && !hasExplicitBookingCode ? (initialFormState as any)?.booking_code : undefined;
       const rawStatusUpper = String(newInspection.status || 'PENDING').trim().toUpperCase();
       const shouldClearApprovals = rawStatusUpper === 'DRAFT' || rawStatusUpper === 'PENDING' || rawStatusUpper === 'SUBMITTED' || rawStatusUpper === 'REJECTED';
       const inspectionToSave: Inspection = {
         ...newInspection,
+        ...(isAatnMode ? { booking_id: undefined, booking_code: undefined } : {}),
         ...(!hasExplicitBookingId && fallbackBookingId ? { booking_id: fallbackBookingId } : {}),
         ...(!hasExplicitBookingCode && fallbackBookingCode ? { booking_code: fallbackBookingCode } : {}),
         ...(shouldClearApprovals
@@ -816,8 +818,8 @@ const App = () => {
                 {view === 'FORM' && (
                     activeInspection?.type === 'IQC' || initialFormState?.type === 'IQC' ? <InspectionFormIQC initialData={activeInspection || initialFormState} onSave={handleSaveInspection} onCancel={() => setView('LIST')} inspections={inspections} user={user} templates={templates} /> : 
                     activeInspection?.type === 'SQC_MAT' || initialFormState?.type === 'SQC_MAT' || activeInspection?.type === 'SQC_VT' || initialFormState?.type === 'SQC_VT' ? <InspectionFormSQC_VT initialData={activeInspection || initialFormState} onSave={handleSaveInspection} onCancel={() => setView((activeInspection as any)?.booking_id || (initialFormState as any)?.booking_id ? 'SUBCONTRACTOR_BOOKING' : 'LIST')} inspections={inspections} user={user} templates={templates} /> :
-                    activeInspection?.type === 'SQC_BTP' || initialFormState?.type === 'SQC_BTP' ? <InspectionFormSQC_BTP initialData={activeInspection || initialFormState} onSave={handleSaveInspection} onCancel={() => setView((activeInspection as any)?.booking_id || (initialFormState as any)?.booking_id ? 'SUBCONTRACTOR_BOOKING' : 'LIST')} inspections={inspections} user={user} templates={templates} /> :
-                    activeInspection?.type === 'SQC_TP' || initialFormState?.type === 'SQC_TP' ? <InspectionFormSQC_TP initialData={activeInspection || initialFormState} onSave={handleSaveInspection} onCancel={() => setView((activeInspection as any)?.booking_id || (initialFormState as any)?.booking_id ? 'SUBCONTRACTOR_BOOKING' : 'LIST')} inspections={inspections} user={user} templates={templates} /> :
+                    activeInspection?.type === 'SQC_BTP' || initialFormState?.type === 'SQC_BTP' ? <InspectionFormSQC_BTP initialData={activeInspection || initialFormState} onSave={handleSaveInspection} onCancel={() => setView((activeInspection as any)?.booking_id || (initialFormState as any)?.booking_id ? 'SUBCONTRACTOR_BOOKING' : 'LIST')} inspections={inspections} user={user} templates={templates} workshops={workshops} /> :
+                    activeInspection?.type === 'SQC_TP' || initialFormState?.type === 'SQC_TP' ? <InspectionFormSQC_TP initialData={activeInspection || initialFormState} onSave={handleSaveInspection} onCancel={() => setView((activeInspection as any)?.booking_id || (initialFormState as any)?.booking_id ? 'SUBCONTRACTOR_BOOKING' : 'LIST')} inspections={inspections} user={user} templates={templates} workshops={workshops} /> :
                     activeInspection?.type === 'FSR' || initialFormState?.type === 'FSR' ? <InspectionFormFRS initialData={activeInspection || initialFormState} onSave={handleSaveInspection} onCancel={() => setView('LIST')} workshops={workshops} user={user} templates={templates} inspections={inspections} /> :
                     activeInspection?.type === 'FQC' || initialFormState?.type === 'FQC' ? <InspectionFormFQC initialData={activeInspection || initialFormState} onSave={handleSaveInspection} onCancel={() => setView('LIST')} workshops={workshops} user={user} templates={templates} inspections={inspections} /> :
                     activeInspection?.type === 'SPR' || initialFormState?.type === 'SPR' ? <InspectionFormSPR initialData={activeInspection || initialFormState} onSave={handleSaveInspection} onCancel={() => setView('LIST')} workshops={workshops} user={user} templates={templates} inspections={inspections} /> :
@@ -842,6 +844,7 @@ const App = () => {
                       {DETAIL_COMPONENT_MAP[activeInspection.type || 'PQC'] ? React.createElement(DETAIL_COMPONENT_MAP[activeInspection.type || 'PQC'], { 
                         inspection: activeInspection, 
                         user, 
+                        workshops,
                         onBack: () => {
                           if (inspectionNavStack.length > 0) {
                             handlePopInspectionStack();

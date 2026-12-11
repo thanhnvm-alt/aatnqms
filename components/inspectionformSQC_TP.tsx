@@ -1,6 +1,6 @@
 
 import React, { useState, useRef, useEffect, useMemo } from 'react';
-import { Inspection, CheckItem, CheckStatus, InspectionStatus, User, MaterialIQC, ModuleId, DefectLibraryItem, SubcontractorBooking } from '../types';
+import { Inspection, CheckItem, CheckStatus, InspectionStatus, User, MaterialIQC, ModuleId, DefectLibraryItem, SubcontractorBooking, Workshop } from '../types';
 import { 
   Save, X, Box, FileText, QrCode, Loader2, Building2, UserCheck, 
   Calendar, CheckSquare, PenTool, Eraser, Plus, Trash2, 
@@ -20,6 +20,7 @@ interface InspectionFormProps {
   inspections: Inspection[];
   user: User;
   templates: Record<string, CheckItem[]>;
+  workshops?: Workshop[];
 }
 
 import { SignaturePad } from './SignaturePad';
@@ -39,9 +40,14 @@ import {
 import { BookingReferenceDocsCard } from './BookingReferenceDocsCard';
 import { BookingSelectorField } from './BookingSelectorField';
 import { buildSqcPrefillFromBooking, mapMaterialRowsToSqc } from '../src/utils/bookingDocuments';
+import {
+  buildAatnInspectionAddress,
+  isAatnDefaultAddress,
+  isSqcAatnFactoryMode,
+} from '../src/utils/sqcLocation';
 import { splitPoTokens } from '../src/utils/poTokens';
 
-export const InspectionFormSQC_TP: React.FC<InspectionFormProps> = ({ initialData, onSave, onCancel, inspections, user, templates }) => {
+export const InspectionFormSQC_TP: React.FC<InspectionFormProps> = ({ initialData, onSave, onCancel, inspections, user, templates, workshops = [] }) => {
   const [formData, setFormData] = useState<Partial<Inspection>>({
     id: initialData?.id || `SQC-TP-${Date.now()}`,
     type: 'SQC_TP' as ModuleId,
@@ -88,6 +94,8 @@ export const InspectionFormSQC_TP: React.FC<InspectionFormProps> = ({ initialDat
   const applyBookingPrefill = (prefill: Partial<Inspection>, overwriteMaterials: boolean) => {
       setFormData(prev => ({
           ...prev,
+          inspectionLocationType: 'BOOKING',
+          aatnWorkshop: '',
           booking_id: prefill.booking_id,
           booking_code: prefill.booking_code,
           po_number: prefill.po_number || prev.po_number,
@@ -134,8 +142,42 @@ export const InspectionFormSQC_TP: React.FC<InspectionFormProps> = ({ initialDat
       }
   };
 
+  const handleSelectAatnFactory = () => {
+      setFormAlert(null);
+      setPendingBookingPrefill(null);
+      setFormData(prev => {
+          const existingAatnWs = String(prev.aatnWorkshop || '').trim();
+          return {
+              ...prev,
+              inspectionLocationType: 'AATN_FACTORY',
+              booking_id: undefined,
+              booking_code: undefined,
+              supplierAddress: buildAatnInspectionAddress(existingAatnWs),
+              ...(existingAatnWs ? { workshop: existingAatnWs } : {}),
+          };
+      });
+  };
+
+  const handleChangeAatnWorkshop = (wsName: string) => {
+      const cleanWs = String(wsName || '').trim();
+      setFormData(prev => ({
+          ...prev,
+          inspectionLocationType: 'AATN_FACTORY',
+          aatnWorkshop: cleanWs,
+          workshop: cleanWs || prev.workshop,
+          supplierAddress: buildAatnInspectionAddress(cleanWs),
+      }));
+  };
+
   const handleClearBooking = () => {
-      setFormData(prev => ({ ...prev, booking_id: undefined, booking_code: undefined }));
+      setFormData(prev => ({
+          ...prev,
+          booking_id: undefined,
+          booking_code: undefined,
+          inspectionLocationType: undefined,
+          aatnWorkshop: '',
+          ...(isAatnDefaultAddress(prev.supplierAddress) ? { supplierAddress: '' } : {}),
+      }));
   };
 
   const handleCommitMatSearch = () => {
@@ -177,7 +219,7 @@ export const InspectionFormSQC_TP: React.FC<InspectionFormProps> = ({ initialDat
   }, []);
 
   useEffect(() => {
-    if (formData.po_number || formData.booking_code || (formData.materials && formData.materials.length > 0)) {
+    if (formData.po_number || formData.booking_code || formData.inspectionLocationType === 'AATN_FACTORY' || formData.aatnWorkshop || (formData.materials && formData.materials.length > 0)) {
         PersistenceService.saveDraft('SQC_TP', user.id, formData);
     }
   }, [formData]);
@@ -535,13 +577,20 @@ export const InspectionFormSQC_TP: React.FC<InspectionFormProps> = ({ initialDat
 
   const handleSubmit = async (targetStatus: InspectionStatus = InspectionStatus.PENDING) => {
     setFormAlert(null);
+    const isAatnMode = isSqcAatnFactoryMode(formData);
+    const aatnWs = String(formData.aatnWorkshop || '').trim();
     if (targetStatus === InspectionStatus.SUBMITTED || targetStatus === InspectionStatus.PENDING) {
       if (!formData.po_number || !formData.supplier || !formData.supplierAddress) {
           setFormAlert({ type: 'warning', title: 'Thiếu thông tin', message: 'Vui lòng nhập đầy đủ Mã PO, Đối tác gia công và Địa điểm kiểm tra.' });
           return;
       }
-      if (!formData.booking_id && !formData.booking_code && !(formData as any).bookingId && !(formData as any).bookingCode) {
-          setFormAlert({ type: 'warning', title: 'Thiếu Mã Book QC', message: 'Vui lòng chọn Mã Book QC từ lịch M03 trước khi lưu hoặc gửi phiếu nghiệm thu SQC.' });
+      if (isAatnMode) {
+          if (!aatnWs) {
+              setFormAlert({ type: 'warning', title: 'Thiếu Xưởng / Kho AATN', message: 'Khi chọn Nghiệm thu tại nhà máy AATN, vui lòng chọn Xưởng hoặc Kho tiếp nhận tại AATN.' });
+              return;
+          }
+      } else if (!formData.booking_id && !formData.booking_code && !(formData as any).bookingId && !(formData as any).bookingCode) {
+          setFormAlert({ type: 'warning', title: 'Thiếu Mã Book QC', message: 'Vui lòng chọn Mã Book QC từ lịch M03 hoặc chọn "Nghiệm thu tại nhà máy AATN" trước khi lưu hoặc gửi phiếu nghiệm thu SQC.' });
           return;
       }
       if (!formData.signature) {
@@ -570,8 +619,11 @@ export const InspectionFormSQC_TP: React.FC<InspectionFormProps> = ({ initialDat
 
         const workingDraft: any = normalizePayloadQuantities({
             ...JSON.parse(JSON.stringify(formData)),
-            booking_id: formData.booking_id,
-            booking_code: formData.booking_code,
+            inspectionLocationType: isAatnMode ? 'AATN_FACTORY' : 'BOOKING',
+            aatnWorkshop: isAatnMode ? aatnWs : '',
+            ...(isAatnMode && aatnWs ? { workshop: aatnWs } : {}),
+            booking_id: isAatnMode ? undefined : formData.booking_id,
+            booking_code: isAatnMode ? undefined : formData.booking_code,
             status: targetStatus,
             inspectedQuantity: totalInspected,
             passedQuantity: totalPassed,
@@ -679,8 +731,13 @@ export const InspectionFormSQC_TP: React.FC<InspectionFormProps> = ({ initialDat
                 sqcType="SQC_TP"
                 currentPoNumber={formData.po_number}
                 currentSupplierName={formData.supplier}
+                inspectionLocationType={formData.inspectionLocationType}
+                aatnWorkshop={formData.aatnWorkshop}
+                workshops={workshops}
                 onSelectBooking={handleSelectBooking}
                 onClearBooking={handleClearBooking}
+                onSelectAatnFactory={handleSelectAatnFactory}
+                onChangeAatnWorkshop={handleChangeAatnWorkshop}
             />
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 <div className="md:col-span-2">
@@ -707,7 +764,7 @@ export const InspectionFormSQC_TP: React.FC<InspectionFormProps> = ({ initialDat
                     <input value={formData.supplier || ''} onChange={e => handleInputChange('supplier', e.target.value)} className="w-full px-3 py-2 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-600 rounded-lg font-bold text-xs min-h-[44px] lg:min-h-[38px] uppercase shadow-inner" placeholder="Tên đơn vị..."/>
                 </div>
                 <div>
-                    <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-widest mb-1 ml-1">Địa chỉ xưởng *</label>
+                    <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-widest mb-1 ml-1">{isSqcAatnFactoryMode(formData) ? 'Địa điểm kiểm tra (AATN) *' : 'Địa chỉ xưởng *'}</label>
                     <div className="flex gap-1.5 items-center">
                         <input value={formData.supplierAddress || ''} onChange={e => handleInputChange('supplierAddress', e.target.value)} className="flex-1 min-w-0 px-3 py-2 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-600 rounded-lg font-bold text-xs min-h-[44px] lg:min-h-[38px] shadow-inner" placeholder="Địa chỉ..."/>
                         <button type="button" onClick={handleGetLocation} disabled={isGettingLocation} className="min-w-[44px] min-h-[44px] lg:min-w-[38px] lg:min-h-[38px] flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-800/50 text-slate-500 dark:text-slate-400 hover:text-teal-600 shrink-0" aria-label="Lấy vị trí GPS"><Locate className="w-4 h-4" /></button>

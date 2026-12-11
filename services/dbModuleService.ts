@@ -12,6 +12,11 @@ import {
 import { collectBookingAllPoTokens, splitPoTokens } from '../src/utils/poTokens.js';
 import { normalizePayloadQuantities, parseQty, isQtySumEqual } from '../src/utils/quantityMath.js';
 import { sanitizeMaterialInspectionPayloadForSave } from '../src/utils/materialChecklistHelpers.js';
+import {
+  normalizeSqcLocationType,
+  buildAatnInspectionAddress,
+  isAatnDefaultAddress,
+} from '../src/utils/sqcLocation.js';
 import { sendPasswordResetEmail } from './emailService.js';
 
 const SCHEMA = '"appQAQC"';
@@ -2191,6 +2196,24 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
     }
   }
 
+  // Server-authoritative SQC-BTP / SQC-TP location mode validation (BOOKING vs AATN_FACTORY)
+  const isSqcBtpOrTp = typeUpper === 'SQC_BTP' || typeUpper === 'SQC_TP';
+  const resolvedLocationType = isSqcBtpOrTp
+    ? normalizeSqcLocationType(payload.inspectionLocationType ?? payload.inspection_location_type)
+    : undefined;
+  const resolvedAatnWorkshop = isSqcBtpOrTp
+    ? String(payload.aatnWorkshop ?? payload.aatn_workshop ?? '').trim()
+    : '';
+
+  if (isSqcBtpOrTp && resolvedLocationType === 'AATN_FACTORY' && isEditableSubmission) {
+    if (!resolvedAatnWorkshop) {
+      throw Object.assign(
+        new Error('Vui lòng chọn Xưởng hoặc Kho tiếp nhận tại Nhà máy AATN trước khi gửi phiếu.'),
+        { statusCode: 400 }
+      );
+    }
+  }
+
   // Normalize Unix timestamp for `date`
   let dateTs = nowTs;
   if (typeof payload.date === 'number') {
@@ -2227,6 +2250,23 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
   const shouldClearL2Only = requestedStatus === 'VERIFIED';
 
   const sanitizedPayload: Record<string, any> = { ...payload };
+  if (isSqcBtpOrTp && resolvedLocationType === 'AATN_FACTORY') {
+    sanitizedPayload.inspectionLocationType = 'AATN_FACTORY';
+    sanitizedPayload.aatnWorkshop = resolvedAatnWorkshop;
+    sanitizedPayload.booking_id = null;
+    sanitizedPayload.booking_code = null;
+    delete sanitizedPayload.bookingId;
+    delete sanitizedPayload.bookingCode;
+    if (resolvedAatnWorkshop) {
+      sanitizedPayload.workshop = resolvedAatnWorkshop;
+    }
+    if (!String(sanitizedPayload.supplierAddress || '').trim() || isAatnDefaultAddress(sanitizedPayload.supplierAddress)) {
+      sanitizedPayload.supplierAddress = buildAatnInspectionAddress(resolvedAatnWorkshop);
+    }
+  } else if (isSqcBtpOrTp) {
+    sanitizedPayload.inspectionLocationType = 'BOOKING';
+    sanitizedPayload.aatnWorkshop = '';
+  }
   if (shouldClearL1AndL2) {
     sanitizedPayload.teamLeadSignature = '';
     sanitizedPayload.teamLeadName = '';
@@ -2367,6 +2407,8 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
     reference_docs_json: JSON.stringify(sanitizedPayload.referenceDocs || []),
     booking_id: sanitizedPayload.booking_id || sanitizedPayload.bookingId || null,
     booking_code: sanitizedPayload.booking_code || sanitizedPayload.bookingCode || null,
+    inspection_location_type: resolvedLocationType || null,
+    aatn_workshop: resolvedLocationType === 'AATN_FACTORY' ? (resolvedAatnWorkshop || null) : null,
     data: JSON.stringify(fullData),
     created_by: inspectorName,
     created_at: createdTs,
@@ -2394,6 +2436,8 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
     : null;
   const hasInspDateManager = inspCols.has('date_manager');
   const hasInspDateQc = inspCols.has('date_qc');
+  const hasInspLocType = inspCols.has('inspection_location_type');
+  const hasInspAatnWs = inspCols.has('aatn_workshop');
   const inspIdxCols = [
     'id', 'created_at', 'updated_at', 'created_by', 'ma_ct', 'ten_ct', 'ma_nha_may', 'ten_hang_muc',
     'workshop', 'status', 'type', 'score', 'headcode', 'stage', 'sub_stage',
@@ -2402,6 +2446,8 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
     ...(hasInspDateManager ? ['date_manager'] : []),
     ...(hasInspDateQc ? ['date_qc'] : []),
     ...(hasExportCacheCols ? ['export_summary', 'export_unit'] : []),
+    ...(hasInspLocType ? ['inspection_location_type'] : []),
+    ...(hasInspAatnWs ? ['aatn_workshop'] : []),
   ];
   const inspIdxVals: any[] = [
     id,
@@ -2430,6 +2476,8 @@ export async function upsertInspectionRecord(rawPayload: any, actorId?: string |
     ...(hasInspDateManager ? [managerDateTs] : []),
     ...(hasInspDateQc ? [qcDateTs] : []),
     ...(hasExportCacheCols ? [exportFields?.exportSummary ?? '', exportFields?.exportUnit ?? ''] : []),
+    ...(hasInspLocType ? [resolvedLocationType || null] : []),
+    ...(hasInspAatnWs ? [resolvedLocationType === 'AATN_FACTORY' ? (resolvedAatnWorkshop || null) : null] : []),
   ];
   const inspIdxPlaceholders = inspIdxVals.map((_, idx) => `$${idx + 1}`).join(', ');
   const inspIdxUpdates = inspIdxCols

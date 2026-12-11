@@ -1,8 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { SubcontractorBooking } from '../types';
-import { fetchSubcontractorBookings } from '../services/apiService';
+import { SubcontractorBooking, Workshop } from '../types';
+import { fetchSubcontractorBookings, fetchWorkshops } from '../services/apiService';
 import { Combobox, ComboboxOption } from '../src/components/qms';
 import { formatUnixToGmt7Ymd } from '../src/utils/bookingDocuments';
+import {
+  AATN_FACTORY_BOOKING_SENTINEL,
+  buildAatnWorkshopOptions,
+  normalizeSqcLocationType,
+} from '../src/utils/sqcLocation';
 import {
   areBookingAndSqcSuppliersCompatible,
   collectBookingAllPoTokens,
@@ -18,7 +23,9 @@ import {
   Building2,
   Calendar,
   CheckCircle2,
+  Factory,
   Link2,
+  MapPin,
   RefreshCw,
   Sparkles,
   Unlink,
@@ -33,8 +40,14 @@ interface BookingSelectorFieldProps {
   currentPoNumber?: string;
   currentSupplierName?: string;
   disabled?: boolean;
+  inspectionLocationType?: 'BOOKING' | 'AATN_FACTORY';
+  aatnWorkshop?: string;
+  workshops?: Workshop[];
+  allowAatnFactory?: boolean;
   onSelectBooking: (booking: SubcontractorBooking) => void;
   onClearBooking: () => void;
+  onSelectAatnFactory?: () => void;
+  onChangeAatnWorkshop?: (workshopName: string) => void;
 }
 
 const STATUS_PRIORITY: Record<string, number> = {
@@ -78,14 +91,24 @@ export const BookingSelectorField: React.FC<BookingSelectorFieldProps> = ({
   currentPoNumber,
   currentSupplierName,
   disabled = false,
+  inspectionLocationType,
+  aatnWorkshop,
+  workshops: propWorkshops = [],
+  allowAatnFactory,
   onSelectBooking,
   onClearBooking,
+  onSelectAatnFactory,
+  onChangeAatnWorkshop,
 }) => {
   const [bookings, setBookings] = useState<SubcontractorBooking[]>([]);
+  const [fetchedWorkshops, setFetchedWorkshops] = useState<Workshop[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [dismissedPoKey, setDismissedPoKey] = useState<string>('');
   const mountedRef = useRef(true);
+
+  const aatnAllowed = allowAatnFactory ?? (sqcType === 'SQC_BTP' || sqcType === 'SQC_TP');
+  const isAatnMode = aatnAllowed && normalizeSqcLocationType(inspectionLocationType) === 'AATN_FACTORY';
 
   const loadBookings = useCallback(async () => {
     setIsLoading(true);
@@ -119,10 +142,17 @@ export const BookingSelectorField: React.FC<BookingSelectorFieldProps> = ({
   useEffect(() => {
     mountedRef.current = true;
     void loadBookings();
+    if (aatnAllowed && propWorkshops.length === 0) {
+      void fetchWorkshops().then((wsList) => {
+        if (mountedRef.current && Array.isArray(wsList)) {
+          setFetchedWorkshops(wsList);
+        }
+      });
+    }
     return () => {
       mountedRef.current = false;
     };
-  }, [loadBookings]);
+  }, [loadBookings, aatnAllowed, propWorkshops.length]);
 
   const sortedBookings = useMemo(() => {
     const normalizedTarget = normalizeSqcType(sqcType);
@@ -154,8 +184,17 @@ export const BookingSelectorField: React.FC<BookingSelectorFieldProps> = ({
     );
   }, [sortedBookings, bookingId, bookingCode]);
 
+  const effectiveWorkshops = propWorkshops.length > 0 ? propWorkshops : fetchedWorkshops;
+  const aatnWorkshopOptions = useMemo<ComboboxOption<string>[]>(() => {
+    return buildAatnWorkshopOptions(effectiveWorkshops).map((opt) => ({
+      value: opt.value,
+      label: opt.label,
+      description: opt.description,
+    }));
+  }, [effectiveWorkshops]);
+
   const options: ComboboxOption<string>[] = useMemo(() => {
-    return sortedBookings.map((b) => {
+    const bookingOpts: ComboboxOption<string>[] = sortedBookings.map((b) => {
       const batchTag =
         b.totalBatchesForPo && b.totalBatchesForPo > 1 && b.batchNumber
           ? ` (Đợt ${b.batchNumber}/${b.totalBatchesForPo})`
@@ -183,9 +222,20 @@ export const BookingSelectorField: React.FC<BookingSelectorFieldProps> = ({
         description: descParts.join(' · '),
       };
     });
-  }, [sortedBookings]);
 
-  const hasLink = Boolean(bookingId || bookingCode);
+    if (!aatnAllowed) return bookingOpts;
+
+    return [
+      {
+        value: AATN_FACTORY_BOOKING_SENTINEL,
+        label: 'Nghiệm thu tại nhà máy AATN (Không qua Book QC)',
+        description: 'Hàng giao thẳng về nhà máy AA Tây Ninh · Gỡ Mã Book QC và bắt buộc chọn Xưởng / Kho tại AATN',
+      },
+      ...bookingOpts,
+    ];
+  }, [sortedBookings, aatnAllowed]);
+
+  const hasLink = !isAatnMode && Boolean(bookingId || bookingCode);
 
   const normalizedCurrentPoKey = useMemo(() => {
     return splitPoTokens(currentPoNumber, { minLength: 3 })
@@ -196,7 +246,7 @@ export const BookingSelectorField: React.FC<BookingSelectorFieldProps> = ({
   }, [currentPoNumber]);
 
   const suggestionBundle = useMemo(() => {
-    if (hasLink || disabled) {
+    if (hasLink || isAatnMode || disabled) {
       return { items: [] as Array<{ booking: SubcontractorBooking; supplierFit: 'MATCH' | 'NEUTRAL' | 'MISMATCH'; sameType: boolean }>, totalCount: 0, hasMultiSupplier: false };
     }
     const inputKeys = splitPoTokens(currentPoNumber, { minLength: 3 })
@@ -257,7 +307,7 @@ export const BookingSelectorField: React.FC<BookingSelectorFieldProps> = ({
       totalCount: matched.length,
       hasMultiSupplier,
     };
-  }, [hasLink, disabled, currentPoNumber, currentSupplierName, sqcType, sortedBookings]);
+  }, [hasLink, isAatnMode, disabled, currentPoNumber, currentSupplierName, sqcType, sortedBookings]);
 
   const showSuggestions =
     suggestionBundle.items.length > 0 &&
@@ -265,21 +315,37 @@ export const BookingSelectorField: React.FC<BookingSelectorFieldProps> = ({
     dismissedPoKey !== normalizedCurrentPoKey;
 
   return (
-    <div className="rounded-xl border border-blue-200/80 dark:border-blue-900/70 bg-blue-50/50 dark:bg-blue-950/20 p-3 space-y-2.5">
+    <div
+      className={`rounded-xl border p-3 space-y-2.5 ${
+        isAatnMode
+          ? 'border-teal-300/90 dark:border-teal-800/80 bg-teal-50/40 dark:bg-teal-950/20'
+          : 'border-blue-200/80 dark:border-blue-900/70 bg-blue-50/50 dark:bg-blue-950/20'
+      }`}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <label className="text-[10px] font-bold text-blue-800 dark:text-blue-300 uppercase tracking-widest flex items-center gap-1.5">
-          <Link2 className="w-3.5 h-3.5 shrink-0" />
-          <span>Mã Book QC (Liên kết M03 — Tự điền PO, NCC, Hạng mục)</span>
+        <label
+          className={`text-[10px] font-bold uppercase tracking-widest flex items-center gap-1.5 ${
+            isAatnMode
+              ? 'text-teal-800 dark:text-teal-300'
+              : 'text-blue-800 dark:text-blue-300'
+          }`}
+        >
+          {isAatnMode ? <Factory className="w-3.5 h-3.5 shrink-0" /> : <Link2 className="w-3.5 h-3.5 shrink-0" />}
+          <span>
+            {aatnAllowed
+              ? 'Mã Book QC / Địa điểm nghiệm thu (M03 hoặc Nhà máy AATN)'
+              : 'Mã Book QC (Liên kết M03 — Tự điền PO, NCC, Hạng mục)'}
+          </span>
         </label>
         <div className="flex items-center gap-1.5">
-          {hasLink && !disabled && (
+          {(hasLink || isAatnMode) && !disabled && (
             <button
               type="button"
               onClick={onClearBooking}
               className="min-h-[44px] lg:min-h-[30px] px-2.5 py-1 rounded-lg border border-red-200 dark:border-red-800/70 bg-white dark:bg-slate-900 text-[10px] font-bold uppercase text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 inline-flex items-center gap-1 transition-colors cursor-pointer"
             >
               <Unlink className="w-3.5 h-3.5" />
-              <span>Gỡ liên kết</span>
+              <span>{isAatnMode ? 'Bỏ chọn AATN' : 'Gỡ liên kết'}</span>
             </button>
           )}
           <button
@@ -296,10 +362,14 @@ export const BookingSelectorField: React.FC<BookingSelectorFieldProps> = ({
       </div>
 
       <Combobox<string>
-        value={selectedBooking ? selectedBooking.id : null}
+        value={isAatnMode ? AATN_FACTORY_BOOKING_SENTINEL : selectedBooking ? selectedBooking.id : null}
         onChange={(selectedId) => {
           if (!selectedId) {
             onClearBooking();
+            return;
+          }
+          if (selectedId === AATN_FACTORY_BOOKING_SENTINEL && aatnAllowed) {
+            onSelectAatnFactory?.();
             return;
           }
           const found = sortedBookings.find((b) => b.id === selectedId);
@@ -310,11 +380,66 @@ export const BookingSelectorField: React.FC<BookingSelectorFieldProps> = ({
         options={options}
         disabled={disabled}
         allowClear={true}
-        placeholder={isLoading ? 'Đang tải danh sách Book QC...' : 'Chọn hoặc tìm Mã Book QC (BK-..., PO, Nhà cung cấp)...'}
-        searchPlaceholder="Tìm Mã Book QC, số PO/PR, nhà cung cấp, QC..."
+        placeholder={
+          isLoading
+            ? 'Đang tải danh sách Book QC...'
+            : aatnAllowed
+              ? 'Chọn Mã Book QC (BK-...) hoặc Nghiệm thu tại nhà máy AATN...'
+              : 'Chọn hoặc tìm Mã Book QC (BK-..., PO, Nhà cung cấp)...'
+        }
+        searchPlaceholder={
+          aatnAllowed
+            ? 'Tìm Mã Book QC, Nhà máy AATN, số PO/PR, nhà cung cấp...'
+            : 'Tìm Mã Book QC, số PO/PR, nhà cung cấp, QC...'
+        }
         emptyText={loadError ? 'Không tải được dữ liệu Book QC' : 'Không tìm thấy lịch Book QC phù hợp'}
-        ariaLabel="Chọn Mã Book QC"
+        ariaLabel="Chọn Mã Book QC hoặc Nghiệm thu tại nhà máy AATN"
       />
+
+      {isAatnMode && (
+        <div className="rounded-lg border border-teal-200 dark:border-teal-800/80 bg-white dark:bg-slate-900 p-3 space-y-2.5">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5">
+            <label className="text-[10px] font-bold text-teal-800 dark:text-teal-300 uppercase tracking-widest flex items-center gap-1.5">
+              <MapPin className="w-3.5 h-3.5 shrink-0" />
+              <span>Xưởng / Kho tiếp nhận tại nhà máy AATN *</span>
+            </label>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              Đã gỡ Mã Book QC · Tự điền địa điểm Nhà máy AATN
+            </span>
+          </div>
+          <Combobox<string>
+            value={aatnWorkshop ? aatnWorkshop : null}
+            onChange={(val) => {
+              onChangeAatnWorkshop?.(val || '');
+            }}
+            options={aatnWorkshopOptions}
+            disabled={disabled}
+            allowClear={true}
+            placeholder="Chọn Xưởng hoặc Kho tiếp nhận tại AATN..."
+            searchPlaceholder="Tìm tên Xưởng hoặc Kho AATN..."
+            emptyText="Không tìm thấy Xưởng / Kho phù hợp"
+            ariaLabel="Chọn Xưởng hoặc Kho tiếp nhận tại nhà máy AATN"
+          />
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-teal-700 dark:text-teal-300">
+              <Factory className="w-3.5 h-3.5 shrink-0" />
+              Nghiệm thu tại nhà máy AATN
+            </span>
+            <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>
+            {aatnWorkshop ? (
+              <span className="inline-flex items-center gap-1 font-medium text-slate-700 dark:text-slate-200">
+                <CheckCircle2 className="w-3.5 h-3.5 text-green-600 dark:text-green-400 shrink-0" />
+                {aatnWorkshop}
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 font-medium text-amber-700 dark:text-amber-300">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                Bắt buộc chọn Xưởng / Kho AATN trước khi gửi phiếu
+              </span>
+            )}
+          </div>
+        </div>
+      )}
 
       {showSuggestions && (
         <div

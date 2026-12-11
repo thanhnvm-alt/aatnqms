@@ -19,6 +19,7 @@ import { ProxyImage } from '../src/components/ProxyImage';
 import { LinkedBookingsBadgeBar } from './LinkedBookingsBadgeBar';
 import { BookingReferenceDocsCard } from './BookingReferenceDocsCard';
 import { PdfExportModal } from '../src/components/PdfExportModal';
+import { isSqcAatnFactoryMode, resolveSqcAatnWorkshopLabel } from '../src/utils/sqcLocation';
 
 interface InspectionDetailProps {
   inspection: Inspection;
@@ -69,6 +70,12 @@ export const InspectionDetailSQC_TP: React.FC<InspectionDetailProps> = ({
   const isVerifiedL1 = String(inspection.status || '').toUpperCase() === 'VERIFIED';
   const isGuest = user.role === 'GUEST';
   const canModify = !isGuest && canUserModifyInspection(inspection, user);
+  const isAatnMode = isSqcAatnFactoryMode(inspection);
+  const aatnWorkshopLabel = useMemo(
+    () => (isAatnMode ? resolveSqcAatnWorkshopLabel(inspection, workshops) : ''),
+    [isAatnMode, inspection, workshops]
+  );
+  const displayAddress = inspection.supplierAddress || inspection.dia_chi_xuong || '';
 
   const handleExportPDF = () => {
       setShowPdfModal(true);
@@ -173,12 +180,17 @@ export const InspectionDetailSQC_TP: React.FC<InspectionDetailProps> = ({
                   <div className="flex items-center gap-2 flex-wrap">
                       <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase border tracking-widest ${isApproved ? 'bg-green-600 text-white border-green-600' : isVerifiedL1 ? 'bg-cyan-600 text-white border-cyan-600' : 'bg-orange-50 dark:bg-orange-900/30 text-orange-600 dark:text-orange-300 border-orange-200 dark:border-orange-800'}`}>{inspection.status}</span>
                       <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono font-medium uppercase tracking-tight tabular-nums">#{inspection.id.split('-').pop()}</span>
-                      {inspection.booking_code && (
+                      {inspection.booking_code ? (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-[10px] font-mono font-bold tabular-nums">
                           <Link2 className="w-3 h-3 shrink-0" />
                           {inspection.booking_code}
                         </span>
-                      )}
+                      ) : isAatnMode ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800 text-[10px] font-bold">
+                          <Factory className="w-3 h-3 shrink-0" />
+                          <span>Tại nhà máy AATN{aatnWorkshopLabel ? ` · ${aatnWorkshopLabel}` : ''}</span>
+                        </span>
+                      ) : null}
                   </div>
               </div>
           </div>
@@ -211,8 +223,22 @@ export const InspectionDetailSQC_TP: React.FC<InspectionDetailProps> = ({
             
             <div className="grid grid-cols-2 md:grid-cols-5 gap-y-6 gap-x-4 text-[10px] font-black text-slate-400 dark:text-slate-500 uppercase tracking-[0.15em] mb-8">
                 <div>
-                    <p className="mb-1 flex items-center gap-1.5"><Link2 className="w-3 h-3 text-blue-500"/> Mã Book QC</p>
-                    <p className={`text-sm tracking-tight font-mono ${inspection.booking_code ? 'text-blue-700 dark:text-blue-300 font-bold' : 'text-slate-500 dark:text-slate-400'}`}>{inspection.booking_code || 'Chưa gắn'}</p>
+                    {isAatnMode && !inspection.booking_code ? (
+                      <>
+                        <p className="mb-1 flex items-center gap-1.5"><Factory className="w-3 h-3 text-teal-600 dark:text-teal-400"/> Nơi nghiệm thu</p>
+                        <p className="text-sm tracking-tight font-bold text-teal-700 dark:text-teal-300 normal-case">Tại nhà máy AATN</p>
+                        {(aatnWorkshopLabel || displayAddress) && (
+                          <p className="text-[11px] font-medium text-slate-600 dark:text-slate-300 normal-case tracking-normal mt-0.5 leading-snug">
+                            {aatnWorkshopLabel || displayAddress}
+                          </p>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <p className="mb-1 flex items-center gap-1.5"><Link2 className="w-3 h-3 text-blue-500"/> Mã Book QC</p>
+                        <p className={`text-sm tracking-tight font-mono ${inspection.booking_code ? 'text-blue-700 dark:text-blue-300 font-bold' : 'text-slate-500 dark:text-slate-400'}`}>{inspection.booking_code || 'Chưa gắn'}</p>
+                      </>
+                    )}
                 </div>
                 <div>
                     <p className="mb-1 flex items-center gap-1.5"><Box className="w-3 h-3"/> Mã PO / LSX</p>

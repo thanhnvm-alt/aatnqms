@@ -18,6 +18,7 @@ import { encodeFilterArrayParam } from '../src/utils/filterParams';
 import { ProxyImage } from '../src/components/ProxyImage';
 import { getProxyImageUrl } from '../src/utils';
 import { formatDisplayDate, getGmt7DayBounds, getGmt7MonthBounds, getImplementationDate } from '../lib/utils';
+import { isSqcAatnFactoryMode, resolveSqcAatnWorkshopLabel } from '../src/utils/sqcLocation';
 import { DateRangePicker } from './DateRangePicker';
 import { SearchableSelect } from './SearchableSelect';
 import { Combobox, ConfirmDialog } from '../src/components/qms';
@@ -1609,6 +1610,12 @@ export const InspectionList: React.FC<InspectionListProps> = ({
                                                 <div className="flex justify-between items-start gap-2">
                                                     <div className="flex items-center gap-2 flex-wrap">
                                                         <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${cfg.bg} ${cfg.color} uppercase border shadow-sm tracking-tight`}>{cfg.label}</span>
+                                                        {isSqcAatnFactoryMode(item) && (
+                                                            <span className="inline-flex items-center gap-1 text-[10px] font-bold text-teal-700 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/60 border border-teal-200 dark:border-teal-800 px-2 py-0.5 rounded-md">
+                                                                <Factory className="w-3 h-3 shrink-0" />
+                                                                Tại nhà máy AATN{resolveSqcAatnWorkshopLabel(item, workshops) ? ` · ${resolveSqcAatnWorkshopLabel(item, workshops)}` : ''}
+                                                            </span>
+                                                        )}
                                                         {(item.po_number || item.poNumber || item.pr_number || item.prNumber) && (
                                                             <span className="text-[10px] font-mono font-bold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-900/40 border border-blue-200 dark:border-blue-800 px-2 py-0.5 rounded-md">
                                                                 PO: {item.po_number || item.poNumber || item.pr_number || item.prNumber}
@@ -1940,6 +1947,12 @@ export const InspectionList: React.FC<InspectionListProps> = ({
                                         </div>
                                         <div className="flex flex-col gap-1 text-[10px] text-slate-500 dark:text-slate-400 font-medium">
                                             <div className="flex items-center gap-1.5 flex-wrap">
+                                                {isSqcAatnFactoryMode(item) && (
+                                                    <span className="inline-flex items-center gap-1 text-teal-700 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/60 border border-teal-200 dark:border-teal-800 px-1.5 py-0.5 rounded text-[10px] font-bold">
+                                                        <Factory className="w-2.5 h-2.5 shrink-0" />
+                                                        Tại nhà máy AATN{resolveSqcAatnWorkshopLabel(item, workshops) ? ` · ${resolveSqcAatnWorkshopLabel(item, workshops)}` : ''}
+                                                    </span>
+                                                )}
                                                 {(item.po_number || item.poNumber || item.pr_number || item.prNumber) && (
                                                     <span className="font-mono text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-900/40 border border-blue-200 dark:border-blue-800 px-1.5 py-0.5 rounded text-[10px] font-bold">
                                                         PO: {item.po_number || item.poNumber || item.pr_number || item.prNumber}
@@ -2022,6 +2035,12 @@ export const InspectionList: React.FC<InspectionListProps> = ({
                                 <div className="mt-3 flex items-center gap-2 flex-wrap">
                                     <span className={`px-2.5 py-1 rounded-md text-xs font-bold uppercase ${['APPROVED', 'LOCKED', 'COMPLETED'].includes(String(selectedItemDesktop.status || '').toUpperCase()) ? 'bg-green-100 dark:bg-green-900/30 text-green-700' : String(selectedItemDesktop.status || '').toUpperCase() === 'VERIFIED' ? 'bg-cyan-100 dark:bg-cyan-900/30 text-cyan-700 dark:text-cyan-300' : ['FLAGGED', 'REJECTED'].includes(String(selectedItemDesktop.status || '').toUpperCase()) ? 'bg-red-100 text-red-700' : ['SUBMITTED', 'PENDING'].includes(String(selectedItemDesktop.status || '').toUpperCase()) ? 'bg-orange-100 dark:bg-orange-900/30 text-orange-700' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 dark:text-slate-500'}`}>{selectedItemDesktop.status}</span>
                                     <span className={`px-2.5 py-1 rounded-md text-xs font-bold uppercase ${MODULE_CONFIG[selectedItemDesktop.type || 'PQC']?.bg} ${MODULE_CONFIG[selectedItemDesktop.type || 'PQC']?.color}`}>{selectedItemDesktop.type}</span>
+                                    {isSqcAatnFactoryMode(selectedItemDesktop) && (
+                                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-bold text-teal-700 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/60 border border-teal-200 dark:border-teal-800">
+                                            <Factory className="w-3.5 h-3.5 shrink-0" />
+                                            Tại nhà máy AATN
+                                        </span>
+                                    )}
                                     {(selectedItemDesktop.po_number || selectedItemDesktop.poNumber || selectedItemDesktop.pr_number || selectedItemDesktop.prNumber) && (
                                         <span className="px-2.5 py-1 rounded-md text-xs font-mono font-bold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-900/40 border border-blue-200 dark:border-blue-800">
                                             Số PO/PR: {selectedItemDesktop.po_number || selectedItemDesktop.poNumber || selectedItemDesktop.pr_number || selectedItemDesktop.prNumber}
@@ -2047,8 +2066,14 @@ export const InspectionList: React.FC<InspectionListProps> = ({
 
                                 <div className="grid grid-cols-2 gap-4">
                                     <div>
-                                        <label className="text-[11px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-widest block mb-1">Xưởng Sản Xuất:</label>
-                                        <p className="text-[14px] font-medium text-slate-800 dark:text-slate-200">{workshopLabels[selectedItemDesktop.workshop || ''] || selectedItemDesktop.workshop || '---'}</p>
+                                        <label className="text-[11px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-widest block mb-1">
+                                            {isSqcAatnFactoryMode(selectedItemDesktop) ? 'Nơi Nghiệm Thu / Xưởng AATN:' : 'Xưởng Sản Xuất:'}
+                                        </label>
+                                        <p className="text-[14px] font-medium text-slate-800 dark:text-slate-200">
+                                            {isSqcAatnFactoryMode(selectedItemDesktop)
+                                              ? `Tại nhà máy AATN${resolveSqcAatnWorkshopLabel(selectedItemDesktop, workshops) ? ` · ${resolveSqcAatnWorkshopLabel(selectedItemDesktop, workshops)}` : ''}`
+                                              : (workshopLabels[selectedItemDesktop.workshop || ''] || selectedItemDesktop.workshop || '---')}
+                                        </p>
                                     </div>
                                     <div>
                                         <label className="text-[11px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-widest block mb-1">Công Đoạn Kiểm Tra:</label>

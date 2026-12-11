@@ -2166,7 +2166,8 @@ export async function getInspectionsList(filters: any = {}, page: number = 1, li
       id, type, po_number, ma_ct, ten_ct, ma_nha_may, ten_hang_muc,
       workshop, created_by, status, date, score, headcode, stage, sub_stage,
       inspected_qty, passed_qty, failed_qty, so_luong_ipo, priority,
-      date_qc, date_manager, created_at, updated_at
+      date_qc, date_manager, created_at, updated_at,
+      inspection_location_type, aatn_workshop
     FROM ${SCHEMA}.inspections
     ${whereSql}
     ORDER BY ${EFFECTIVE_INSPECTION_TS_EXPR} DESC NULLS LAST, created_at DESC NULLS LAST
@@ -2204,6 +2205,8 @@ export async function getInspectionsList(filters: any = {}, page: number = 1, li
       priority: row.priority || undefined,
       date_qc: row.date_qc ? Number(row.date_qc) : undefined,
       date_manager: row.date_manager ? Number(row.date_manager) : undefined,
+      inspectionLocationType: row.inspection_location_type || undefined,
+      aatnWorkshop: row.aatn_workshop || undefined,
       created_at: createdTs,
       createdAt: createdTs,
       updatedAt: updatedTs,
@@ -3045,6 +3048,8 @@ function hydrateFormRowToInspection(row: any, defaultType: string = 'SQC_BTP'): 
     pmComment: row.pm_comment || extraData.pmComment || '',
     booking_id: row.booking_id || extraData.booking_id || extraData.bookingId || undefined,
     booking_code: row.booking_code || extraData.booking_code || extraData.bookingCode || undefined,
+    inspectionLocationType: row.inspection_location_type || extraData.inspectionLocationType || extraData.inspection_location_type || undefined,
+    aatnWorkshop: row.aatn_workshop || extraData.aatnWorkshop || extraData.aatn_workshop || undefined,
     created_at: createdTs,
     createdAt: createdTs,
     updatedAt: updatedTs,
@@ -7872,7 +7877,14 @@ export async function manualAssignInspectionBooking(inspectionId: string, bookin
   const oldBookingCode = row.booking_code;
 
   await query(
-    `UPDATE ${SCHEMA}.inspections SET booking_id = $2, booking_code = $3, version = version + 1, updated_at = EXTRACT(EPOCH FROM NOW()) WHERE id = $1`,
+    `UPDATE ${SCHEMA}.inspections
+     SET booking_id = $2,
+         booking_code = $3,
+         inspection_location_type = CASE WHEN COALESCE($2, '') <> '' OR COALESCE($3, '') <> '' THEN 'BOOKING' ELSE inspection_location_type END,
+         aatn_workshop = CASE WHEN COALESCE($2, '') <> '' OR COALESCE($3, '') <> '' THEN NULL ELSE aatn_workshop END,
+         version = version + 1,
+         updated_at = EXTRACT(EPOCH FROM NOW())
+     WHERE id = $1`,
     [inspectionId, bookingId || null, bookingCode || null]
   );
 
@@ -7885,7 +7897,14 @@ export async function manualAssignInspectionBooking(inspectionId: string, bookin
         updated_at = EXTRACT(EPOCH FROM NOW()),
         data = CASE 
           WHEN data IS NOT NULL AND data != '' 
-          THEN (data::jsonb || jsonb_build_object('booking_id', $2::text, 'booking_code', $3::text, 'bookingId', $2::text, 'bookingCode', $3::text))::text 
+          THEN (data::jsonb || jsonb_build_object(
+            'booking_id', $2::text,
+            'booking_code', $3::text,
+            'bookingId', $2::text,
+            'bookingCode', $3::text,
+            'inspectionLocationType', CASE WHEN COALESCE($2, '') <> '' OR COALESCE($3, '') <> '' THEN 'BOOKING' ELSE COALESCE(data::jsonb->>'inspectionLocationType', 'BOOKING') END,
+            'aatnWorkshop', CASE WHEN COALESCE($2, '') <> '' OR COALESCE($3, '') <> '' THEN '' ELSE COALESCE(data::jsonb->>'aatnWorkshop', '') END
+          ))::text 
           ELSE data 
         END
        WHERE id = $1`,

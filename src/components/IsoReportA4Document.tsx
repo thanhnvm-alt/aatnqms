@@ -8,6 +8,7 @@ import {
   ResolvedMediaEntry,
 } from '../utils/pdfExportUtils';
 import { resolveDisplayTopLevelItems } from '../utils/materialChecklistHelpers';
+import { isSqcAatnFactoryMode, resolveSqcAatnWorkshopLabel } from '../utils/sqcLocation';
 
 export interface IsoReportA4DocumentProps {
   mode: 'inspection' | 'ncr';
@@ -661,14 +662,29 @@ export const IsoReportA4Document: React.FC<IsoReportA4DocumentProps> = ({
     { label: 'Xưởng / Công đoạn', value: workshopStageDisplay || '---' },
   ];
 
-  if (inspection.booking_code) {
+  const isAatnMode = isSqcAatnFactoryMode(inspection);
+  const aatnWsLabel = isAatnMode ? resolveSqcAatnWorkshopLabel(inspection) : '';
+
+  if (isAatnMode && !inspection.booking_code) {
+    metaRows.push({
+      label: 'Hình thức nghiệm thu',
+      value: 'Tại nhà máy AATN (Không qua Book QC)',
+    });
+    metaRows.push({
+      label: 'Xưởng / Kho AATN',
+      value: aatnWsLabel || inspection.workshop || '---',
+    });
+  } else if (inspection.booking_code) {
     metaRows.push({ label: 'Mã Book QC', value: inspection.booking_code, mono: true });
   }
   if (supplierDisplay) {
     metaRows.push({ label: 'Nhà cung cấp / GCN', value: supplierDisplay });
   }
   if (supplierAddress) {
-    metaRows.push({ label: 'Địa chỉ xưởng / NCC', value: supplierAddress });
+    metaRows.push({
+      label: isAatnMode ? 'Địa điểm kiểm tra' : 'Địa chỉ xưởng / NCC',
+      value: supplierAddress,
+    });
   }
   if (inspection.nguoi_lien_he || inspection.so_dien_thoai) {
     metaRows.push({
