@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import html2pdf from 'html2pdf.js';
 import {
   AlertCircle,
   CheckCircle2,
@@ -138,6 +137,9 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
     setErrorMsg('');
     setSuccessMsg('');
     try {
+      const html2pdfModule = await import('html2pdf.js');
+      const html2pdf = html2pdfModule.default || (html2pdfModule as any);
+
       const opt: any = {
         margin: [8, 6, 8, 6],
         filename,
@@ -148,7 +150,8 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
           allowTaint: false,
           backgroundColor: '#ffffff',
           logging: false,
-          windowWidth: 794,
+          scrollX: 0,
+          scrollY: 0,
         },
         jsPDF: {
           unit: 'mm',
@@ -158,7 +161,7 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
         },
         pagebreak: {
           mode: ['css', 'legacy'],
-          avoid: ['.iso-avoid-break', 'tr', 'figure'],
+          avoid: ['.iso-avoid-break'],
         },
       };
 
@@ -321,12 +324,12 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
           </div>
         )}
 
-        {/* Scrollable A4 White Paper Stage */}
+        {/* Scrollable A4 White Paper Stage (748px = exact 198mm printable width for A4 with 6mm left/right margins) */}
         <div className="iso-print-scroll flex-1 min-h-0 overflow-auto bg-slate-200 dark:bg-slate-950 p-3 sm:p-6">
-          <div className="w-fit mx-auto">
+          <div className="iso-print-frame w-[748px] mx-auto bg-white shadow-lg border border-slate-300">
             <div
               ref={exportRef}
-              className="iso-print-paper bg-white text-slate-900 shadow-lg border border-slate-300"
+              className="iso-print-paper w-full bg-white text-slate-900"
             >
               <IsoReportA4Document
                 mode={mode}

@@ -229,7 +229,7 @@ export const InspectionDetailIQC: React.FC<InspectionDetailProps> = ({ inspectio
                                         {hasFail && <span className="bg-red-600 text-white px-2 py-0.5 rounded-full text-[9px] font-black uppercase shadow-sm">NCR</span>}
                                         {hasCond && <span className="bg-amber-500 text-white px-2 py-0.5 rounded-full text-[9px] font-black uppercase shadow-sm">CĐK</span>}
                                     </div>
-                                    <p className="text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase mt-1 tabular-nums">Loại kiểm: {mat.inspectType || '100%'} • {mat.deliveryQty} {mat.unit}</p>
+                                    <p className="text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase mt-1 tabular-nums">Loại kiểm: {mat.inspectType || '100%'} • {mat.deliveryQty} {mat.unit} • {(mat.items || []).length} tiêu chí</p>
                                 </div>
                             </div>
                             <span className="min-w-[44px] min-h-[44px] lg:min-w-[36px] lg:min-h-[36px] flex items-center justify-center shrink-0">

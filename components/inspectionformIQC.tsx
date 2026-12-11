@@ -49,6 +49,13 @@ const UNIT_OPTIONS = [
 import { SignaturePad } from './SignaturePad';
 import { getProxyImageUrl } from '../src/utils';
 import { Combobox, ConfirmDialog, FormAlertBanner, FormAlertState, extractFormErrorMessage } from '../src/components/qms';
+import {
+  buildGroupTemplateItems,
+  mergeMissingGroupTemplateItems,
+  normalizeMaterialsForForm,
+  resolveMatchedTemplateCategory,
+  sanitizeMaterialInspectionPayloadForSave,
+} from '../src/utils/materialChecklistHelpers';
 
 export const InspectionFormIQC: React.FC<InspectionFormProps> = ({ initialData, onSave, onCancel, inspections, user, templates }) => {
   const [formData, setFormData] = useState<Partial<Inspection>>({
@@ -57,7 +64,8 @@ export const InspectionFormIQC: React.FC<InspectionFormProps> = ({ initialData, 
     type: 'IQC' as ModuleId,
     date: initialData?.date || new Date().toISOString().split('T')[0],
     status: initialData?.status || InspectionStatus.DRAFT,
-    materials: initialData?.materials || [],
+    materials: normalizeMaterialsForForm(initialData?.materials || []),
+    items: [],
     supportingDocs: initialData?.supportingDocs || SUPPORTING_DOC_TEMPLATES.map(name => ({ id: `doc_${Math.random()}`, name, verified: false })),
     referenceDocs: initialData?.referenceDocs || [],
     inspectorName: initialData?.inspectorName || user.name,
@@ -126,7 +134,12 @@ export const InspectionFormIQC: React.FC<InspectionFormProps> = ({ initialData, 
   const recoverDraft = async () => {
     const saved = await PersistenceService.getDraft('IQC', user.id);
     if (saved) {
-      setFormData(saved as Inspection);
+      const savedObj = saved as Inspection;
+      setFormData({
+        ...savedObj,
+        materials: normalizeMaterialsForForm(savedObj.materials || []),
+        items: [],
+      });
       setHasDraft(false);
     }
   };
@@ -136,10 +149,21 @@ export const InspectionFormIQC: React.FC<InspectionFormProps> = ({ initialData, 
     setHasDraft(false);
   };
 
+  const iqcTpl = useMemo(() => templates['IQC'] || [], [templates]);
+
+  const iqcGroupCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of iqcTpl) {
+      const cat = String(item?.category || '').trim();
+      if (!cat) continue;
+      counts.set(cat, (counts.get(cat) || 0) + 1);
+    }
+    return counts;
+  }, [iqcTpl]);
+
   const iqcGroups = useMemo(() => {
-      const iqcTpl = templates['IQC'] || [];
-      return Array.from(new Set(iqcTpl.map(i => i.category))).filter(Boolean).sort();
-  }, [templates]);
+      return Array.from(iqcGroupCounts.keys());
+  }, [iqcGroupCounts]);
 
   const filteredMaterials = useMemo(() => {
       if (!matSearch.trim()) return formData.materials || [];
@@ -160,10 +184,14 @@ export const InspectionFormIQC: React.FC<InspectionFormProps> = ({ initialData, 
         const materials = result.items as Material[];
         const matIqc: MaterialIQC[] = materials.map(m => {
           const hasProject = !!(m.Ma_Tender || m.projectName);
+          const matchedCat = resolveMatchedTemplateCategory(
+            (m as any).materialGroup || (m as any).groupDesc || '',
+            iqcGroups
+          );
           return {
             id: m.id,
             name: m.shortText || m.material,
-            category: 'Vật tư',
+            category: matchedCat,
             inspectType: 'AQL',
             scope: hasProject ? 'PROJECT' : 'COMMON',
             projectCode: m.Ma_Tender || (hasProject ? '' : 'Dùng Chung'),
@@ -172,7 +200,7 @@ export const InspectionFormIQC: React.FC<InspectionFormProps> = ({ initialData, 
             deliveryQty: m.orderQuantity,
             unit: m.orderUnit,
             criteria: [],
-            items: [],
+            items: matchedCat ? buildGroupTemplateItems(iqcTpl, matchedCat) : [],
             inspectQty: m.orderQuantity,
             passQty: 0,
             failQty: 0,
@@ -292,8 +320,7 @@ export const InspectionFormIQC: React.FC<InspectionFormProps> = ({ initialData, 
             }
         }
         if (field === 'category') {
-            const iqcTpl = templates['IQC'] || [];
-            mat.items = iqcTpl.filter(i => i.category === value).map(i => ({ ...i, id: `chk_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`, status: CheckStatus.PENDING, notes: '', images: [] }));
+            mat.items = buildGroupTemplateItems(iqcTpl, value);
         }
         
         if (field === 'scope') { 
@@ -328,6 +355,43 @@ export const InspectionFormIQC: React.FC<InspectionFormProps> = ({ initialData, 
       matItems[itemIdx] = { ...matItems[itemIdx], [field]: value };
       nextMaterials[matIdx].items = matItems;
       setFormData(prev => ({ ...prev, materials: nextMaterials }));
+  };
+
+  const toggleMaterialItemSelection = (matIdx: number, itemIdx: number) => {
+      setFormData(prev => {
+          const nextMaterials = [...(prev.materials || [])];
+          if (!nextMaterials[matIdx]) return prev;
+          const matItems = [...(nextMaterials[matIdx].items || [])];
+          const cur = matItems[itemIdx];
+          if (!cur) return prev;
+          matItems[itemIdx] = { ...cur, isSelected: !(cur.isSelected !== false) };
+          nextMaterials[matIdx] = { ...nextMaterials[matIdx], items: matItems };
+          return { ...prev, materials: nextMaterials };
+      });
+  };
+
+  const setAllMaterialItemsSelection = (matIdx: number, selected: boolean) => {
+      setFormData(prev => {
+          const nextMaterials = [...(prev.materials || [])];
+          if (!nextMaterials[matIdx]) return prev;
+          const matItems = (nextMaterials[matIdx].items || []).map(it => ({ ...it, isSelected: selected }));
+          nextMaterials[matIdx] = { ...nextMaterials[matIdx], items: matItems };
+          return { ...prev, materials: nextMaterials };
+      });
+  };
+
+  const loadMissingTemplateItemsForMaterial = (matIdx: number) => {
+      setFormData(prev => {
+          const nextMaterials = [...(prev.materials || [])];
+          if (!nextMaterials[matIdx]) return prev;
+          const merged = mergeMissingGroupTemplateItems(
+              nextMaterials[matIdx].items,
+              iqcTpl,
+              nextMaterials[matIdx].category
+          );
+          nextMaterials[matIdx] = { ...nextMaterials[matIdx], items: merged };
+          return { ...prev, materials: nextMaterials };
+      });
   };
 
   const toggleDoc = (id: string) => {
@@ -495,7 +559,7 @@ export const InspectionFormIQC: React.FC<InspectionFormProps> = ({ initialData, 
         const totalPassed = sumQty((formData.materials || []).map((mat: any) => mat.passQty));
         const totalFailed = sumQty((formData.materials || []).map((mat: any) => mat.failQty));
 
-        const workingDraft: Inspection = normalizePayloadQuantities({
+        const rawDraft: Inspection = normalizePayloadQuantities({
             ...JSON.parse(JSON.stringify(formData)),
             status: InspectionStatus.PENDING,
             inspectedQuantity: totalInspected,
@@ -503,11 +567,16 @@ export const InspectionFormIQC: React.FC<InspectionFormProps> = ({ initialData, 
             failedQuantity: totalFailed,
             updatedAt: new Date().toISOString()
         });
+        const workingDraft = sanitizeMaterialInspectionPayloadForSave(rawDraft);
 
         const preparedInspection = await preprocessInspectionPayloadForStorage(workingDraft, (pct) => {
             setUploadProgress(pct);
         });
-        setFormData(preparedInspection);
+        setFormData({
+            ...preparedInspection,
+            materials: normalizeMaterialsForForm(preparedInspection.materials || []),
+            items: [],
+        });
 
         await onSave(preparedInspection);
         clearDraft();
@@ -725,18 +794,45 @@ export const InspectionFormIQC: React.FC<InspectionFormProps> = ({ initialData, 
             </div>
             
             <div className="space-y-3">
-                {filteredMaterials.map((mat, matIdx) => {
+                {filteredMaterials.map((mat, filteredIdx) => {
+                    const realIdx = (formData.materials || []).findIndex(m => m.id === mat.id);
+                    const matIdx = realIdx >= 0 ? realIdx : filteredIdx;
                     const isExp = expandedMaterial === mat.id;
                     const passRate = calcQtyRatePercent(mat.passQty, mat.inspectQty, 1);
-                    const hasFail = mat.items?.some(it => it.status === CheckStatus.FAIL);
-                    const hasCond = mat.items?.some(it => it.status === CheckStatus.CONDITIONAL);
-                    const allPass = (mat.items?.length || 0) > 0 && mat.items?.every(it => it.status === CheckStatus.PASS);
+                    const allMatItems = mat.items || [];
+                    const selectedMatItems = allMatItems.filter(it => it.isSelected !== false);
+                    const hasFail = selectedMatItems.some(it => it.status === CheckStatus.FAIL);
+                    const hasCond = selectedMatItems.some(it => it.status === CheckStatus.CONDITIONAL);
+                    const allPass = selectedMatItems.length > 0 && selectedMatItems.every(it => it.status === CheckStatus.PASS);
+
+                    const currentCat = String(mat.category || '').trim();
+                    const categoryOptions = [
+                        ...(currentCat && !iqcGroups.some(g => g.toLowerCase() === currentCat.toLowerCase())
+                            ? [{ value: currentCat, label: currentCat, description: 'Từ PO / Tùy chỉnh — chọn nhóm để nạp tiêu chí' }]
+                            : []),
+                        ...iqcGroups.map(g => ({
+                            value: g,
+                            label: g,
+                            description: `${iqcGroupCounts.get(g) || 0} tiêu chí`,
+                        })),
+                    ];
+                    const matchingGroupTemplates = currentCat
+                        ? iqcTpl.filter(t => String(t?.category || '').trim().toLowerCase() === currentCat.toLowerCase())
+                        : [];
+                    const existingLabelsSet = new Set(
+                        allMatItems.map(it => String(it?.label || it?.name || '').trim().toLowerCase()).filter(Boolean)
+                    );
+                    const missingGroupCount = matchingGroupTemplates.filter(t => {
+                        const k = String(t?.label || t?.name || '').trim().toLowerCase();
+                        return k && !existingLabelsSet.has(k);
+                    }).length;
+                    const allSelected = allMatItems.length > 0 && selectedMatItems.length === allMatItems.length;
                     
                     return (
                     <div key={mat.id} className={`bg-white dark:bg-slate-900 rounded-xl border shadow-sm overflow-hidden animate-in zoom-in duration-200 ${allPass ? 'border-green-200 dark:border-green-800 ring-1 ring-green-50' : hasFail ? 'border-red-200 ring-1 ring-red-50' : 'border-slate-200 dark:border-slate-700'}`}>
                         <div className={`p-3 flex items-center justify-between cursor-pointer transition-colors ${isExp ? 'bg-blue-50 dark:bg-blue-900/20 border-b border-blue-100 dark:border-slate-700' : 'bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/50 dark:bg-slate-800/50'}`} onClick={() => setExpandedMaterial(isExp ? null : mat.id)}>
                             <div className="flex items-center gap-3 flex-1 overflow-hidden">
-                                <div className={`w-8 h-8 rounded-lg flex items-center justify-center text-[10px] font-bold shrink-0 shadow-sm ${isExp ? 'bg-blue-600 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 dark:text-slate-500'}`}>{matIdx + 1}</div>
+                                <div className={`w-8 h-8 rounded-lg flex items-center justify-center text-[10px] font-bold shrink-0 shadow-sm tabular-nums ${isExp ? 'bg-blue-600 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 dark:text-slate-500'}`}>{filteredIdx + 1}</div>
                                 <div className="flex-1 overflow-hidden">
                                     <div className="flex items-center gap-2">
                                         <h4 className="font-bold text-slate-800 dark:text-slate-200 uppercase tracking-tight truncate text-xs">{mat.name || 'VẬT TƯ MỚI'}</h4>
@@ -746,7 +842,17 @@ export const InspectionFormIQC: React.FC<InspectionFormProps> = ({ initialData, 
                                             {hasCond && <span className="bg-amber-500 text-white px-2 py-0.5 rounded-full text-[7px] font-black uppercase tracking-widest shadow-sm flex items-center gap-1"><Info className="w-2.5 h-2.5"/> CĐK</span>}
                                         </div>
                                     </div>
-                                    <div className="flex items-center gap-2 mt-0.5"><span className="text-[9px] font-bold text-slate-400 dark:text-slate-500 uppercase">{mat.scope === 'COMMON' ? 'Dùng chung' : mat.projectCode}</span><span className="px-1.5 py-0.5 bg-green-50 dark:bg-green-900/20 text-green-600 dark:text-green-500 rounded text-[8px] font-bold uppercase border border-green-100">{passRate}% ĐẠT</span></div>
+                                    <div className="flex flex-wrap items-center gap-2 mt-0.5 text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                        <span className="font-bold uppercase">{mat.scope === 'COMMON' ? 'Dùng chung' : mat.projectCode}</span>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="font-bold text-green-600 dark:text-green-500 uppercase">{passRate}% ĐẠT</span>
+                                        {allMatItems.length > 0 && (
+                                            <>
+                                                <span aria-hidden="true">·</span>
+                                                <span className="font-semibold text-blue-600 dark:text-blue-400">Chọn {selectedMatItems.length}/{allMatItems.length} tiêu chí</span>
+                                            </>
+                                        )}
+                                    </div>
                                 </div>
                             </div>
                             <div className="flex items-center gap-1.5"><button onClick={(e) => { e.stopPropagation(); setDeleteMatIdx(matIdx); }} className="min-w-[44px] min-h-[44px] lg:min-w-[36px] lg:min-h-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20" type="button" aria-label="Xóa vật tư"><Trash2 className="w-4 h-4"/></button>{isExp ? <ChevronUp className="w-5 h-5 text-blue-500 dark:text-blue-400"/> : <ChevronDown className="w-5 h-5 text-slate-400"/>}</div>
@@ -803,25 +909,16 @@ export const InspectionFormIQC: React.FC<InspectionFormProps> = ({ initialData, 
 
                                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
                                   <div className="sm:col-span-4">
-                                      <label className="text-[9px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-widest block mb-1">Chủng loại</label>
-                                      <div className="relative">
-                                          <input 
-                                              value={mat.category || ''} 
-                                              onChange={e => {
-                                                  const val = e.target.value;
-                                                  updateMaterial(matIdx, 'category', val);
-                                              }} 
-                                              list={`category-list-${matIdx}`}
-                                              className="w-full pl-3 pr-8 py-2 border border-slate-300 dark:border-slate-600 rounded-md font-bold outline-none text-xs min-h-[44px] lg:min-h-[38px] bg-white dark:bg-slate-900 shadow-sm"
-                                              placeholder="Tìm chủng loại..."
-                                          />
-                                          <datalist id={`category-list-${matIdx}`}>
-                                              {iqcGroups.map(g => <option key={g} value={g} />)}
-                                          </datalist>
-                                          <div className="absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none opacity-40">
-                                              <Search className="w-3.5 h-3.5" />
-                                          </div>
-                                      </div>
+                                      <label className="text-[9px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-widest block mb-1">Chủng loại (Nhóm vật tư)</label>
+                                      <Combobox
+                                          value={currentCat || null}
+                                          onChange={val => updateMaterial(matIdx, 'category', val || '')}
+                                          allowClear={true}
+                                          placeholder="Chọn chủng loại..."
+                                          searchPlaceholder="Tìm nhóm vật tư..."
+                                          ariaLabel="Chủng loại vật tư"
+                                          options={categoryOptions}
+                                      />
                                   </div>
                                   <div className="sm:col-span-3">
                                       <label className="text-[9px] font-black text-blue-600 dark:text-blue-400 uppercase tracking-widest block mb-1">Loại kiểm</label>
@@ -879,97 +976,171 @@ export const InspectionFormIQC: React.FC<InspectionFormProps> = ({ initialData, 
                                 </div>
 
                                 <div className="space-y-3 mt-4 border-t border-slate-100 dark:border-slate-800 pt-4">
-                                    <div className="flex justify-between items-center px-1">
-                                        <h5 className="text-[10px] font-black text-slate-700 dark:text-slate-300 uppercase tracking-widest flex items-center gap-2">
-                                            <CheckSquare className="w-4 h-4 text-blue-600 dark:text-blue-400"/> DANH MỤC HẠNG MỤC KIỂM TRA
-                                        </h5>
-                                        <button 
-                                            onClick={() => {
-                                                const newItem: CheckItem = { 
-                                                    id: `chk_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-                                                    category: mat.category || '',
-                                                    label: '',
-                                                    status: CheckStatus.PENDING,
-                                                    notes: '',
-                                                    images: []
-                                                };
-                                                const nextMats = [...(formData.materials || [])];
-                                                nextMats[matIdx] = { ...nextMats[matIdx], items: [...(nextMats[matIdx].items || []), newItem] };
-                                                setFormData(prev => ({ ...prev, materials: nextMats }));
-                                            }}
-                                            className="min-w-[44px] min-h-[44px] lg:min-w-[34px] lg:min-h-[34px] flex items-center justify-center text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-slate-800 rounded-lg border border-blue-200 dark:border-slate-700"
-                                            type="button"
-                                            aria-label="Thêm hạng mục kiểm tra"
-                                        >
-                                            <Plus className="w-4 h-4" />
-                                        </button>
+                                    <div className="flex flex-wrap justify-between items-center gap-2 px-1">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            <h5 className="text-[10px] font-black text-slate-700 dark:text-slate-300 uppercase tracking-widest flex items-center gap-2">
+                                                <CheckSquare className="w-4 h-4 text-blue-600 dark:text-blue-400"/> DANH MỤC HẠNG MỤC KIỂM TRA
+                                            </h5>
+                                            {allMatItems.length > 0 && (
+                                                <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 tabular-nums">
+                                                    · Đang chọn {selectedMatItems.length}/{allMatItems.length} mục
+                                                </span>
+                                            )}
+                                        </div>
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                            {allMatItems.length > 0 && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setAllMaterialItemsSelection(matIdx, !allSelected)}
+                                                    className="min-h-[44px] lg:min-h-[34px] px-3 py-1.5 text-[10px] font-bold uppercase tracking-wide rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap shrink-0 transition-colors"
+                                                >
+                                                    {allSelected ? 'Bỏ chọn hết' : 'Chọn tất cả'}
+                                                </button>
+                                            )}
+                                            {missingGroupCount > 0 && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => loadMissingTemplateItemsForMaterial(matIdx)}
+                                                    className="min-h-[44px] lg:min-h-[34px] px-3 py-1.5 text-[10px] font-bold uppercase tracking-wide rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-900/20 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/40 whitespace-nowrap shrink-0 transition-colors tabular-nums"
+                                                >
+                                                    + Nạp mẫu ({missingGroupCount})
+                                                </button>
+                                            )}
+                                            <button 
+                                                onClick={() => {
+                                                    const newItem: CheckItem = { 
+                                                        id: `chk_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+                                                        category: mat.category || '',
+                                                        label: '',
+                                                        status: CheckStatus.PENDING,
+                                                        notes: '',
+                                                        images: [],
+                                                        isSelected: true
+                                                    };
+                                                    const nextMats = [...(formData.materials || [])];
+                                                    nextMats[matIdx] = { ...nextMats[matIdx], items: [...(nextMats[matIdx].items || []), newItem] };
+                                                    setFormData(prev => ({ ...prev, materials: nextMats }));
+                                                }}
+                                                className="min-w-[44px] min-h-[44px] lg:min-w-[34px] lg:min-h-[34px] px-2.5 flex items-center justify-center gap-1 text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-slate-800 rounded-lg border border-blue-200 dark:border-slate-700 whitespace-nowrap shrink-0"
+                                                type="button"
+                                                aria-label="Thêm hạng mục kiểm tra"
+                                            >
+                                                <Plus className="w-4 h-4" />
+                                                <span className="text-[10px] font-bold uppercase hidden sm:inline">Thêm mục</span>
+                                            </button>
+                                        </div>
                                     </div>
 
-                                    {(mat.items || []).map((item, itemIdx) => (
-                                        <div key={item.id} className={`bg-white dark:bg-slate-900 rounded-xl p-3 border shadow-sm ${item.status === CheckStatus.FAIL ? 'border-red-300 bg-red-50 dark:bg-red-900/10' : 'border-slate-200 dark:border-slate-700'}`}>
-                                            <div className="flex justify-between items-center mb-2 border-b border-slate-50 dark:border-slate-800 pb-2 gap-2">
-                                                <div className="flex-1">
-                                                    <input 
-                                                        value={item.label || ''} 
-                                                        onChange={e => updateMaterialItem(matIdx, itemIdx, 'label', e.target.value)} 
-                                                        className="w-full min-h-[44px] lg:min-h-[34px] font-bold bg-transparent outline-none text-slate-800 dark:text-slate-200 uppercase text-xs" 
-                                                        placeholder="Tên hạng mục..." 
-                                                    />
-                                                </div>
-                                                <button 
-                                                    onClick={() => {
-                                                        const nextMats = [...(formData.materials || [])];
-                                                        nextMats[matIdx].items = (nextMats[matIdx].items || []).filter((_, i) => i !== itemIdx);
-                                                        setFormData(prev => ({ ...prev, materials: nextMats }));
-                                                    }}
-                                                    className="min-w-[44px] min-h-[44px] lg:min-w-[34px] lg:min-h-[34px] flex items-center justify-center text-slate-400 hover:text-red-500 rounded-lg hover:bg-red-50 dark:hover:bg-red-900/20 shrink-0"
-                                                    type="button"
-                                                    aria-label="Xóa hạng mục"
-                                                >
-                                                    <Trash2 className="w-4 h-4" />
-                                                </button>
-                                            </div>
-                                            
-                                            <div className="space-y-2">
-                                                <textarea 
-                                                    value={item.notes || ''}
-                                                    onChange={e => updateMaterialItem(matIdx, itemIdx, 'notes', e.target.value)}
-                                                    className="w-full px-3 py-2 border border-slate-200 dark:border-slate-700 rounded-lg text-xs outline-none focus:ring-1 ring-blue-100 bg-white dark:bg-slate-900"
-                                                    placeholder="Ghi chú kết quả..."
-                                                    rows={2}
-                                                />
-                                                
-                                                <div className="flex flex-wrap gap-2 items-center justify-between">
-                                                    <div className="flex bg-slate-100 dark:bg-slate-800 p-1 rounded-lg gap-1 border border-slate-200 dark:border-slate-700 w-fit">
-                                                        {[CheckStatus.PASS, CheckStatus.FAIL, CheckStatus.CONDITIONAL].map(st => (
-                                                            <button key={st} onClick={() => updateMaterialItem(matIdx, itemIdx, 'status', st)} className={`min-h-[44px] lg:min-h-[34px] px-3 py-1.5 rounded-md font-bold uppercase transition-all text-[10px] ${item.status === st ? (st === CheckStatus.PASS ? 'bg-green-600 text-white shadow-sm' : st === CheckStatus.FAIL ? 'bg-red-600 text-white shadow-sm' : 'bg-amber-500 text-white shadow-sm') : 'text-slate-500 dark:text-slate-400 hover:bg-white dark:hover:bg-slate-900'}`} type="button">{st === CheckStatus.PASS ? 'Đạt' : st === CheckStatus.FAIL ? 'Hỏng' : 'CĐK'}</button>
-                                                        ))}
-                                                    </div>
-                                                    <div className="flex items-center gap-1.5">
-                                                        <button onClick={() => { setActiveUploadContext({ type: 'ITEM', matIdx, itemIdx }); cameraInputRef.current?.click(); }} className="min-w-[44px] min-h-[44px] lg:min-w-[36px] lg:min-h-[36px] flex items-center justify-center bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-500 dark:text-slate-400 hover:text-blue-600" type="button" aria-label="Chụp ảnh hạng mục"><Camera className="w-4 h-4"/></button>
-                                                        <button onClick={() => { setActiveUploadContext({ type: 'ITEM', matIdx, itemIdx }); fileInputRef.current?.click(); }} className="min-w-[44px] min-h-[44px] lg:min-w-[36px] lg:min-h-[36px] flex items-center justify-center bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-500 dark:text-slate-400 hover:text-blue-600" type="button" aria-label="Chọn ảnh hạng mục"><ImageIcon className="w-4 h-4"/></button>
-                                                    </div>
-                                                </div>
-                                                
-                                                <div className="flex gap-2 overflow-x-auto no-scrollbar min-h-[48px] py-1">
-                                                    {(item.images || []).map((img, i) => (
-                                                        <div key={i} className="relative group shrink-0">
-                                                            <div className="cursor-zoom-in" onClick={() => setEditorState({ images: item.images || [], index: i, context: { type: 'ITEM', matIdx, itemIdx } })}>
-                                                                <img src={getProxyImageUrl(img)} alt="Ảnh item" className="w-12 h-12 rounded-lg border border-slate-200 dark:border-slate-700 object-cover shadow-sm" />
-                                                            </div>
-                                                            <button type="button" aria-label="Xóa ảnh" onClick={() => {
-                                                                const nextMats = [...(formData.materials || [])];
-                                                                const nextItems = [...(nextMats[matIdx].items || [])];
-                                                                nextItems[itemIdx].images = nextItems[itemIdx].images?.filter((_, idx) => idx !== i);
-                                                                nextMats[matIdx].items = nextItems;
-                                                                setFormData(prev => ({ ...prev, materials: nextMats }));
-                                                            }} className="absolute -top-1 -right-1 bg-red-600 text-white w-6 h-6 flex items-center justify-center rounded-full opacity-100 lg:opacity-0 lg:group-hover:opacity-100 transition-opacity shadow-sm"><X className="w-3 h-3"/></button>
-                                                        </div>
-                                                    ))}
-                                                </div>
-                                            </div>
+                                    {allMatItems.length === 0 ? (
+                                        <div className="p-4 rounded-xl border border-dashed border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/30 text-center space-y-1">
+                                            <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                                                Chưa có hạng mục kiểm tra cho vật tư này
+                                            </p>
+                                            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                                Chọn Chủng loại (Nhóm vật tư) ở trên để tự động nạp tiêu chí mẫu, hoặc bấm "+ Thêm mục".
+                                            </p>
                                         </div>
-                                    ))}
+                                    ) : (
+                                        allMatItems.map((item, itemIdx) => {
+                                            const isItemSelected = item.isSelected !== false;
+                                            return (
+                                            <div key={item.id || itemIdx} className={`rounded-xl p-3 border transition-opacity ${
+                                                !isItemSelected
+                                                    ? 'bg-slate-50/80 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700 opacity-65'
+                                                    : item.status === CheckStatus.FAIL
+                                                    ? 'border-red-300 bg-red-50 dark:bg-red-900/10 shadow-sm'
+                                                    : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 shadow-sm'
+                                            }`}>
+                                                <div className={`flex justify-between items-center gap-2 ${isItemSelected ? 'mb-2 border-b border-slate-50 dark:border-slate-800 pb-2' : ''}`}>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => toggleMaterialItemSelection(matIdx, itemIdx)}
+                                                        aria-pressed={isItemSelected}
+                                                        aria-label={isItemSelected ? `Bỏ chọn hạng mục ${item.label || ''}` : `Chọn hạng mục ${item.label || ''}`}
+                                                        className="min-w-[44px] min-h-[44px] lg:min-w-[34px] lg:min-h-[34px] flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0 transition-colors"
+                                                    >
+                                                        {isItemSelected ? (
+                                                            <CheckSquare className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+                                                        ) : (
+                                                            <Square className="w-5 h-5 text-slate-400 dark:text-slate-500" />
+                                                        )}
+                                                    </button>
+                                                    <div className="flex-1 min-w-0">
+                                                        {isItemSelected ? (
+                                                            <input 
+                                                                value={item.label || ''} 
+                                                                onChange={e => updateMaterialItem(matIdx, itemIdx, 'label', e.target.value)} 
+                                                                className="w-full min-h-[44px] lg:min-h-[34px] font-bold bg-transparent outline-none text-slate-800 dark:text-slate-200 uppercase text-xs" 
+                                                                placeholder="Tên hạng mục..." 
+                                                            />
+                                                        ) : (
+                                                            <div className="flex flex-wrap items-center gap-2 py-1">
+                                                                <span className="font-semibold text-slate-500 dark:text-slate-400 uppercase text-xs line-through">
+                                                                    {item.label || 'Hạng mục chưa đặt tên'}
+                                                                </span>
+                                                                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                                                                    · Không áp dụng (sẽ không lưu)
+                                                                </span>
+                                                            </div>
+                                                        )}
+                                                    </div>
+                                                    <button 
+                                                        onClick={() => {
+                                                            const nextMats = [...(formData.materials || [])];
+                                                            nextMats[matIdx].items = (nextMats[matIdx].items || []).filter((_, i) => i !== itemIdx);
+                                                            setFormData(prev => ({ ...prev, materials: nextMats }));
+                                                        }}
+                                                        className="min-w-[44px] min-h-[44px] lg:min-w-[34px] lg:min-h-[34px] flex items-center justify-center text-slate-400 hover:text-red-500 rounded-lg hover:bg-red-50 dark:hover:bg-red-900/20 shrink-0"
+                                                        type="button"
+                                                        aria-label="Xóa hạng mục"
+                                                    >
+                                                        <Trash2 className="w-4 h-4" />
+                                                    </button>
+                                                </div>
+                                                
+                                                {isItemSelected && (
+                                                    <div className="space-y-2">
+                                                        <textarea 
+                                                            value={item.notes || ''}
+                                                            onChange={e => updateMaterialItem(matIdx, itemIdx, 'notes', e.target.value)}
+                                                            className="w-full px-3 py-2 border border-slate-200 dark:border-slate-700 rounded-lg text-xs outline-none focus:ring-1 ring-blue-100 bg-white dark:bg-slate-900"
+                                                            placeholder="Ghi chú kết quả..."
+                                                            rows={2}
+                                                        />
+                                                        
+                                                        <div className="flex flex-wrap gap-2 items-center justify-between">
+                                                            <div className="flex bg-slate-100 dark:bg-slate-800 p-1 rounded-lg gap-1 border border-slate-200 dark:border-slate-700 w-fit">
+                                                                {[CheckStatus.PASS, CheckStatus.FAIL, CheckStatus.CONDITIONAL].map(st => (
+                                                                    <button key={st} onClick={() => updateMaterialItem(matIdx, itemIdx, 'status', st)} className={`min-h-[44px] lg:min-h-[34px] px-3 py-1.5 rounded-md font-bold uppercase transition-all text-[10px] ${item.status === st ? (st === CheckStatus.PASS ? 'bg-green-600 text-white shadow-sm' : st === CheckStatus.FAIL ? 'bg-red-600 text-white shadow-sm' : 'bg-amber-500 text-white shadow-sm') : 'text-slate-500 dark:text-slate-400 hover:bg-white dark:hover:bg-slate-900'}`} type="button">{st === CheckStatus.PASS ? 'Đạt' : st === CheckStatus.FAIL ? 'Hỏng' : 'CĐK'}</button>
+                                                                ))}
+                                                            </div>
+                                                            <div className="flex items-center gap-1.5">
+                                                                <button onClick={() => { setActiveUploadContext({ type: 'ITEM', matIdx, itemIdx }); cameraInputRef.current?.click(); }} className="min-w-[44px] min-h-[44px] lg:min-w-[36px] lg:min-h-[36px] flex items-center justify-center bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-500 dark:text-slate-400 hover:text-blue-600" type="button" aria-label="Chụp ảnh hạng mục"><Camera className="w-4 h-4"/></button>
+                                                                <button onClick={() => { setActiveUploadContext({ type: 'ITEM', matIdx, itemIdx }); fileInputRef.current?.click(); }} className="min-w-[44px] min-h-[44px] lg:min-w-[36px] lg:min-h-[36px] flex items-center justify-center bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-500 dark:text-slate-400 hover:text-blue-600" type="button" aria-label="Chọn ảnh hạng mục"><ImageIcon className="w-4 h-4"/></button>
+                                                            </div>
+                                                        </div>
+                                                        
+                                                        <div className="flex gap-2 overflow-x-auto no-scrollbar min-h-[48px] py-1">
+                                                            {(item.images || []).map((img, i) => (
+                                                                <div key={i} className="relative group shrink-0">
+                                                                    <div className="cursor-zoom-in" onClick={() => setEditorState({ images: item.images || [], index: i, context: { type: 'ITEM', matIdx, itemIdx } })}>
+                                                                        <img src={getProxyImageUrl(img)} alt="Ảnh item" className="w-12 h-12 rounded-lg border border-slate-200 dark:border-slate-700 object-cover shadow-sm" />
+                                                                    </div>
+                                                                    <button type="button" aria-label="Xóa ảnh" onClick={() => {
+                                                                        const nextMats = [...(formData.materials || [])];
+                                                                        const nextItems = [...(nextMats[matIdx].items || [])];
+                                                                        nextItems[itemIdx].images = nextItems[itemIdx].images?.filter((_, idx) => idx !== i);
+                                                                        nextMats[matIdx].items = nextItems;
+                                                                        setFormData(prev => ({ ...prev, materials: nextMats }));
+                                                                    }} className="absolute -top-1 -right-1 bg-red-600 text-white w-6 h-6 flex items-center justify-center rounded-full opacity-100 lg:opacity-0 lg:group-hover:opacity-100 transition-opacity shadow-sm"><X className="w-3 h-3"/></button>
+                                                                </div>
+                                                            ))}
+                                                        </div>
+                                                    </div>
+                                                )}
+                                            </div>
+                                        )})
+                                    )}
                                 </div>
 
                                 {/* MATERIAL IMAGES SECTION */}

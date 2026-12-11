@@ -18,6 +18,7 @@ import { TwoTierApproval } from './TwoTierApproval';
 import { LinkedBookingsBadgeBar } from './LinkedBookingsBadgeBar';
 import { BookingReferenceDocsCard } from './BookingReferenceDocsCard';
 import { PdfExportModal } from '../src/components/PdfExportModal';
+import { resolveDisplayTopLevelItems } from '../src/utils/materialChecklistHelpers';
 
 interface InspectionDetailProps {
   inspection: Inspection;
@@ -127,6 +128,38 @@ export const InspectionDetailSQC_VT: React.FC<InspectionDetailProps> = ({
     if (isValid(d)) return formatDateFns(d, 'dd/MM/yyyy');
     return inspection.date;
   }, [inspection.date]);
+
+  const topLevelItemsForNotes = useMemo(
+    () => resolveDisplayTopLevelItems(inspection),
+    [inspection]
+  );
+
+  const notedCriteriaEntries = useMemo(() => {
+    const entries: Array<{ key: string; title: string; status: string; notes: string }> = [];
+    (inspection.materials || []).forEach((mat, mIdx) => {
+      (mat.items || []).forEach((item, iIdx) => {
+        if (item?.notes && String(item.notes).trim()) {
+          entries.push({
+            key: `mat_${mat.id || mIdx}_${item.id || iIdx}`,
+            title: `${mat.name ? `${mat.name} — ` : ''}${item.label}`,
+            status: item.status,
+            notes: item.notes,
+          });
+        }
+      });
+    });
+    topLevelItemsForNotes.forEach((item, iIdx) => {
+      if (item?.notes && String(item.notes).trim()) {
+        entries.push({
+          key: `top_${item.id || iIdx}`,
+          title: item.label,
+          status: item.status,
+          notes: item.notes,
+        });
+      }
+    });
+    return entries;
+  }, [inspection.materials, topLevelItemsForNotes]);
 
   // --- ISO PERMISSION LOGIC ---
   const isOwner = inspection.inspectorName === user.name;
@@ -374,7 +407,7 @@ export const InspectionDetailSQC_VT: React.FC<InspectionDetailProps> = ({
                                             {mat.materialCode && (
                                                 <span className="text-[10px] font-bold font-mono text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-900/30 px-2 py-0.5 rounded border border-blue-200 dark:border-blue-800">{mat.materialCode}</span>
                                             )}
-                                            <p className="text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase">Quy cách: {mat.deliveryQty} {mat.unit}</p>
+                                            <p className="text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase">Quy cách: {mat.deliveryQty} {mat.unit} • {(mat.items || []).length} tiêu chí</p>
                                         </div>
                                     </div>
                                 </div>
@@ -475,7 +508,7 @@ export const InspectionDetailSQC_VT: React.FC<InspectionDetailProps> = ({
 
 
             {/* --- NOTES & CONCLUSIONS SECTION (BEFORE SIGNATURES) --- */}
-            {(inspection.summary || inspection.productionComment || (inspection.items?.some(i => i.notes))) && (
+            {(inspection.summary || inspection.productionComment || notedCriteriaEntries.length > 0) && (
                 <section className="bg-white dark:bg-slate-900 p-8 rounded-[2.5rem] border border-slate-200 dark:border-slate-700 shadow-sm space-y-6">
                     <h3 className="text-amber-800 border-b border-amber-50 pb-4 font-black text-[11px] uppercase tracking-[0.25em] flex items-center gap-2">
                         <MessageSquare className="w-5 h-5 text-amber-500"/> GHI CHÚ & KẾT LUẬN CHI TIẾT
@@ -494,22 +527,24 @@ export const InspectionDetailSQC_VT: React.FC<InspectionDetailProps> = ({
                             </div>
                         )}
 
-                        <div className="space-y-3 px-2">
-                            <p className="text-[10px] font-black text-slate-400 dark:text-slate-500 uppercase tracking-widest flex items-center gap-2">
-                                <span className="w-1.5 h-1.5 rounded-full bg-slate-300 dark:bg-slate-600"></span> Ghi chú chi tiết theo hạng mục
-                            </p>
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                {inspection.items?.filter(item => item.notes).map((item, iIdx) => (
-                                    <div key={iIdx} className="group bg-slate-50 dark:bg-slate-800/50 p-4 rounded-2xl border border-slate-100 dark:border-slate-800 hover:bg-white dark:bg-slate-900 hover:shadow-md transition-all">
-                                        <div className="flex justify-between items-start mb-2">
-                                            <p className="text-[10px] font-black text-slate-800 dark:text-slate-200 uppercase tracking-tight leading-none truncate flex-1">{item.label}</p>
-                                            <span className={`text-[8px] font-black px-1.5 py-0.5 rounded leading-none shrink-0 ml-2 ${item.status === CheckStatus.PASS ? 'bg-green-100 dark:bg-green-900/30 text-green-700' : 'bg-red-100 text-red-700'}`}>{item.status}</span>
+                        {notedCriteriaEntries.length > 0 && (
+                            <div className="space-y-3 px-2">
+                                <p className="text-[10px] font-black text-slate-400 dark:text-slate-500 uppercase tracking-widest flex items-center gap-2">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-slate-300 dark:bg-slate-600"></span> Ghi chú chi tiết theo hạng mục
+                                </p>
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                    {notedCriteriaEntries.map((entry) => (
+                                        <div key={entry.key} className="group bg-slate-50 dark:bg-slate-800/50 p-4 rounded-2xl border border-slate-100 dark:border-slate-800 hover:bg-white dark:bg-slate-900 hover:shadow-md transition-all">
+                                            <div className="flex justify-between items-start mb-2 gap-2">
+                                                <p className="text-[10px] font-black text-slate-800 dark:text-slate-200 uppercase tracking-tight leading-snug flex-1">{entry.title}</p>
+                                                <span className={`text-[8px] font-black px-1.5 py-0.5 rounded leading-none shrink-0 ${entry.status === CheckStatus.PASS ? 'bg-green-100 dark:bg-green-900/30 text-green-700' : entry.status === CheckStatus.FAIL ? 'bg-red-100 text-red-700' : 'bg-amber-100 text-amber-700'}`}>{entry.status}</span>
+                                            </div>
+                                            <p className="text-[11px] text-slate-600 dark:text-slate-400 font-medium italic border-l-2 border-slate-200 dark:border-slate-700 pl-3">"{entry.notes}"</p>
                                         </div>
-                                        <p className="text-[11px] text-slate-600 dark:text-slate-400 dark:text-slate-500 font-medium italic border-l-2 border-slate-200 dark:border-slate-700 pl-3">"{item.notes}"</p>
-                                    </div>
-                                ))}
+                                    ))}
+                                </div>
                             </div>
-                        </div>
+                        )}
                     </div>
                 </section>
             )}

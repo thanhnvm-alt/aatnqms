@@ -161,6 +161,7 @@ export interface CheckItem {
   standard?: string;
   defectIds?: string[];
   method?: string;
+  isSelected?: boolean;
 }
 
 export interface QMSImage {

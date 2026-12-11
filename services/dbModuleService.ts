@@ -11,6 +11,7 @@ import {
 } from './traceabilityIndexService.js';
 import { collectBookingAllPoTokens, splitPoTokens } from '../src/utils/poTokens.js';
 import { normalizePayloadQuantities, parseQty, isQtySumEqual } from '../src/utils/quantityMath.js';
+import { sanitizeMaterialInspectionPayloadForSave } from '../src/utils/materialChecklistHelpers.js';
 import { sendPasswordResetEmail } from './emailService.js';
 
 const SCHEMA = '"appQAQC"';
@@ -1486,6 +1487,19 @@ export async function getTemplatesMap() {
       map[r.module_id] = safeJsonParse<any[]>(r.data, []);
     }
   }
+  if (
+    Array.isArray(map['SQC_MAT']) &&
+    map['SQC_MAT'].length > 0 &&
+    (!Array.isArray(map['SQC_VT']) || map['SQC_VT'].length === 0)
+  ) {
+    map['SQC_VT'] = map['SQC_MAT'];
+  } else if (
+    Array.isArray(map['SQC_VT']) &&
+    map['SQC_VT'].length > 0 &&
+    (!Array.isArray(map['SQC_MAT']) || map['SQC_MAT'].length === 0)
+  ) {
+    map['SQC_MAT'] = map['SQC_VT'];
+  }
   return map;
 }
 
@@ -1938,7 +1952,9 @@ const ALLOWED_INSPECTION_TRANSITIONS: Record<CanonicalInspectionState, Canonical
 };
 
 export async function upsertInspectionRecord(rawPayload: any, actorId?: string | null, actorUser?: any) {
-  const payload = normalizePayloadQuantities(stripTransientMediaUrlParams(rawPayload));
+  const payload = sanitizeMaterialInspectionPayloadForSave(
+    normalizePayloadQuantities(stripTransientMediaUrlParams(rawPayload))
+  );
   const nowTs = Math.floor(Date.now() / 1000);
   const typeUpper = String(payload.type || 'PQC').toUpperCase();
   const id = payload.id || crypto.randomUUID();

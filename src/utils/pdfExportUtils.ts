@@ -2,6 +2,7 @@ import QRCode from 'qrcode';
 import { CheckStatus, Inspection, NCR } from '../../types';
 import { fetchNcrs } from '../../services/apiService';
 import { getProxyImageUrl } from '../utils';
+import { resolveDisplayTopLevelItems } from './materialChecklistHelpers';
 
 export interface PdfReportTypeMeta {
   code: string;
@@ -229,8 +230,8 @@ export function computeInspectionStats(inspection: Inspection): InspectionPdfSta
     ipo = mats.reduce((acc, m) => acc + (Number(m?.orderQty) || Number(m?.deliveryQty) || 0), 0);
   }
 
-  // Count checklist items across both top-level items & material sub-items
-  const topItems = Array.isArray(inspection.items) ? inspection.items : [];
+  // Count checklist items across visible top-level items & material sub-items
+  const topItems = resolveDisplayTopLevelItems(inspection);
   const matItems = mats.flatMap((m) => (Array.isArray(m?.items) ? m.items : []));
   const allItems = [...topItems, ...matItems];
 
@@ -471,7 +472,7 @@ export function collectReportMediaUrls(
       inspection.reportImages || (inspection.reportImage ? [inspection.reportImage] : []);
     rpImages.forEach(addPhoto);
 
-    (inspection.items || []).forEach((it) => {
+    resolveDisplayTopLevelItems(inspection).forEach((it) => {
       (it?.images || []).forEach(addPhoto);
     });
 

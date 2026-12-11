@@ -427,7 +427,28 @@ const App = () => {
   const loadUsers = async () => { try { const data = await fetchUsers(); if (data?.length > 0) { setUsers(data); if (typeof window !== 'undefined') (window as any).__usersCache = data; } else { setUsers(MOCK_USERS); if (typeof window !== 'undefined') (window as any).__usersCache = MOCK_USERS; } } catch (e) { if (isAuthExpiredError(e)) return; setUsers(MOCK_USERS); if (typeof window !== 'undefined') (window as any).__usersCache = MOCK_USERS; } };
   const loadRoles = async () => { try { const data = await fetchRoles(); if (data?.length > 0) { setRoles(data); if (typeof window !== 'undefined') (window as any).__rolesCache = data; } } catch (e) { if (isAuthExpiredError(e)) return; console.error("Load roles failed:", e); } };
   const loadWorkshops = async () => { try { const data = await fetchWorkshops(); if (data?.length > 0) setWorkshops(data); else setWorkshops(MOCK_WORKSHOPS); } catch (e) { setWorkshops(MOCK_WORKSHOPS); } };
-  const loadTemplates = async () => { try { const data = await fetchTemplates(); if (data && Object.keys(data).length > 0) setTemplates(prev => ({ ...prev, ...data })); } catch (e) {} };
+  const loadTemplates = async () => {
+    try {
+      const data = await fetchTemplates();
+      if (data && Object.keys(data).length > 0) {
+        const normalized = { ...data };
+        if (
+          Array.isArray(normalized['SQC_MAT']) &&
+          normalized['SQC_MAT'].length > 0 &&
+          (!Array.isArray(normalized['SQC_VT']) || normalized['SQC_VT'].length === 0)
+        ) {
+          normalized['SQC_VT'] = normalized['SQC_MAT'];
+        } else if (
+          Array.isArray(normalized['SQC_VT']) &&
+          normalized['SQC_VT'].length > 0 &&
+          (!Array.isArray(normalized['SQC_MAT']) || normalized['SQC_MAT'].length === 0)
+        ) {
+          normalized['SQC_MAT'] = normalized['SQC_VT'];
+        }
+        setTemplates(prev => ({ ...prev, ...normalized }));
+      }
+    } catch (e) {}
+  };
   
   const loadInspections = async (page: number = 1, filters: any = {}) => {
     setIsLoadingInspections(true);
@@ -634,10 +655,11 @@ const App = () => {
 
   const startCreateInspection = async (moduleId: ModuleId) => {
       setShowModuleSelector(false);
+      const isMaterialBasedForm = moduleId === 'IQC' || moduleId === 'SQC_VT' || moduleId === 'SQC_MAT';
       const template = templates[moduleId] || INITIAL_CHECKLIST_TEMPLATE;
       setInitialFormState({ 
         type: moduleId, 
-        items: JSON.parse(JSON.stringify(template)) 
+        items: isMaterialBasedForm ? [] : JSON.parse(JSON.stringify(template)) 
       });
       setActiveInspection(null); setView('FORM');
   };

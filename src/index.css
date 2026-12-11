@@ -101,6 +101,7 @@
     background: #ffffff !important;
   }
 
+  body.iso-printing-active .iso-print-frame,
   body.iso-printing-active .iso-print-paper {
     width: 100% !important;
     max-width: none !important;

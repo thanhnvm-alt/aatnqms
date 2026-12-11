@@ -827,7 +827,10 @@ export function buildSqcPrefillFromBooking(
   const joinedPo = allPoList.join(', ') || String(booking.poNumber || '').trim();
   const primaryPo = allPoList[0] || String(booking.poNumber || '').trim();
 
-  const mappedItems: CheckItem[] = hasItems
+  const isSqcMaterialForm = targetType === 'SQC_VT' || targetType === 'SQC_MAT';
+  const mappedItems: CheckItem[] = isSqcMaterialForm
+    ? []
+    : hasItems
     ? booking.items!.map((it: any, idx: number) => {
         const itemPoTokens = splitPoTokens([it?.poNumber, it?.po_number, it?.prNumber, it?.pr_number]);
         const itemPo = itemPoTokens.join(', ') || primaryPo;
