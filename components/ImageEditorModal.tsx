@@ -42,6 +42,8 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
   const [showCloseConfirm, setShowCloseConfirm] = useState(false);
   const [initialZoom, setInitialZoom] = useState<number>(1);
   const startPan = useRef({ x: 0, y: 0 });
+  const pointerDownPos = useRef({ x: 0, y: 0 });
+  const didPanDrag = useRef(false);
   
   // Edit Mode State
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -116,21 +118,55 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
     );
   };
 
+  const handleWheel = useCallback((e: React.WheelEvent) => {
+    if (loadError) return;
+    if (Math.abs(e.deltaY) < 1 && Math.abs(e.deltaX) < 1) return;
+    const factor = e.deltaY < 0 ? 1.15 : 0.87;
+    setZoom((prev) => {
+      const next = Math.min(8, Math.max(1, Number((prev * factor).toFixed(2))));
+      if (next <= 1.02) {
+        setPan({ x: 0, y: 0 });
+        return 1;
+      }
+      return next;
+    });
+  }, [loadError]);
+
+  const adjustZoomBy = useCallback((delta: number) => {
+    setZoom((prev) => {
+      const next = Math.min(8, Math.max(1, Number((prev + delta).toFixed(2))));
+      if (next <= 1.02) {
+        setPan({ x: 0, y: 0 });
+        return 1;
+      }
+      return next;
+    });
+  }, []);
+
+  const resetZoomPan = useCallback(() => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  }, []);
+
   const handlePointerDown = (e: React.MouseEvent | React.TouchEvent) => {
     if ('touches' in e && e.touches.length === 2) {
         setIsPanning(false);
+        didPanDrag.current = true;
         setInitialDistance(getDistance(e.touches));
         setInitialZoom(zoom);
         return;
     }
+
+    const clientX = 'touches' in e ? e.touches[0].clientX : (e as React.MouseEvent).clientX;
+    const clientY = 'touches' in e ? e.touches[0].clientY : (e as React.MouseEvent).clientY;
+    pointerDownPos.current = { x: clientX, y: clientY };
+    didPanDrag.current = false;
 
     if (isEditing) {
         if (isLoadingImage || loadError) return;
         
         if (mode === 'pan') {
           setIsPanning(true);
-          const clientX = 'touches' in e ? e.touches[0].clientX : (e as React.MouseEvent).clientX;
-          const clientY = 'touches' in e ? e.touches[0].clientY : (e as React.MouseEvent).clientY;
           startPan.current = { x: clientX - pan.x, y: clientY - pan.y };
           return;
         }
@@ -142,8 +178,6 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
         }
     } else if (zoom > 1) {
         setIsPanning(true);
-        const clientX = 'touches' in e ? e.touches[0].clientX : (e as React.MouseEvent).clientX;
-        const clientY = 'touches' in e ? e.touches[0].clientY : (e as React.MouseEvent).clientY;
         startPan.current = { x: clientX - pan.x, y: clientY - pan.y };
     }
   };
@@ -153,20 +187,26 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
         const dist = getDistance(e.touches);
         if (dist > 0) {
             const scale = dist / initialDistance;
-            const newZoom = Math.min(8, Math.max(1, initialZoom * scale));
+            const newZoom = Math.min(8, Math.max(1, Number((initialZoom * scale).toFixed(2))));
             setZoom(newZoom);
-            // If we zoom back to 1, reset pan
-            if (newZoom <= 1.01) setPan({ x: 0, y: 0 });
+            if (newZoom <= 1.02) setPan({ x: 0, y: 0 });
         }
         return;
+    }
+
+    const clientX = 'touches' in e ? e.touches[0].clientX : (e as React.MouseEvent).clientX;
+    const clientY = 'touches' in e ? e.touches[0].clientY : (e as React.MouseEvent).clientY;
+    if (
+      Math.abs(clientX - pointerDownPos.current.x) > 5 ||
+      Math.abs(clientY - pointerDownPos.current.y) > 5
+    ) {
+      didPanDrag.current = true;
     }
 
     if (isEditing) {
         if (isLoadingImage || loadError) return;
 
         if (isPanning && zoom > 1) {
-            const clientX = 'touches' in e ? e.touches[0].clientX : (e as React.MouseEvent).clientX;
-            const clientY = 'touches' in e ? e.touches[0].clientY : (e as React.MouseEvent).clientY;
             setPan({
                 x: clientX - startPan.current.x,
                 y: clientY - startPan.current.y
@@ -177,8 +217,6 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
         if (mode === 'text') return;
         draw(e);
     } else if (isPanning && zoom > 1) {
-        const clientX = 'touches' in e ? e.touches[0].clientX : (e as React.MouseEvent).clientX;
-        const clientY = 'touches' in e ? e.touches[0].clientY : (e as React.MouseEvent).clientY;
         setPan({
             x: clientX - startPan.current.x,
             y: clientY - startPan.current.y
@@ -189,17 +227,21 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
   const handlePointerUp = () => {
     setInitialDistance(null);
     
-    // Double tap to zoom
-    const now = Date.now();
-    if (now - lastTap.current < 300 && !isEditing) {
-      if (zoom > 1) {
-        setZoom(1);
-        setPan({ x: 0, y: 0 });
+    // Double tap / double click on canvas/image to toggle zoom (only when not dragging)
+    if (!didPanDrag.current && !isEditing && !loadError) {
+      const now = Date.now();
+      if (now - lastTap.current < 300) {
+        if (zoom > 1.05) {
+          setZoom(1);
+          setPan({ x: 0, y: 0 });
+        } else {
+          setZoom(2.2);
+        }
+        lastTap.current = 0;
       } else {
-        setZoom(2.5);
+        lastTap.current = now;
       }
     }
-    lastTap.current = now;
 
     if (isEditing) {
         if (isPanning) setIsPanning(false);
@@ -301,6 +343,33 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
     setSaveError(null);
     setRetryNonce(0);
   }, [currentIndex]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (activeText) return;
+      if (e.key === 'Escape') {
+        if (isDirty) setShowCloseConfirm(true);
+        else onClose();
+      } else if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        adjustZoomBy(0.5);
+      } else if (e.key === '-') {
+        e.preventDefault();
+        adjustZoomBy(-0.5);
+      } else if (e.key === '0') {
+        e.preventDefault();
+        resetZoomPan();
+      } else if (!isEditing && images.length > 1 && e.key === 'ArrowLeft') {
+        setZoom(1); setPan({ x: 0, y: 0 });
+        setCurrentIndex(prev => (prev === 0 ? images.length - 1 : prev - 1));
+      } else if (!isEditing && images.length > 1 && e.key === 'ArrowRight') {
+        setZoom(1); setPan({ x: 0, y: 0 });
+        setCurrentIndex(prev => (prev === images.length - 1 ? 0 : prev + 1));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeText, adjustZoomBy, resetZoomPan, isDirty, isEditing, images.length, onClose]);
 
   const rotateCanvas90Deg = () => {
     const canvas = canvasRef.current;
@@ -544,7 +613,8 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
 
       {/* VIEWPORT: Integrated Centered Display */}
       <div 
-        className="flex-1 relative flex items-center justify-center bg-[#0c1421] overflow-hidden select-none" 
+        className="flex-1 min-h-0 relative flex items-center justify-center bg-[#0c1421] overflow-hidden select-none p-2 sm:p-4" 
+        onWheel={handleWheel}
         onMouseDown={handlePointerDown} 
         onMouseMove={handlePointerMove} 
         onMouseUp={handlePointerUp} 
@@ -564,10 +634,10 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
         {!isEditing ? (
           <>
             <div 
-                className={`relative transition-transform duration-75 ease-out overflow-hidden ${loadError ? 'min-w-[280px] min-h-[220px] flex items-center justify-center' : ''}`}
+                className={`relative flex items-center justify-center ${isPanning ? '' : 'transition-transform duration-100 ease-out'} ${loadError ? 'min-w-[280px] min-h-[220px]' : ''}`}
                 style={{ 
-                    transform: `scale(${zoom}) translate(${pan.x / zoom}px, ${pan.y / zoom}px)`, 
-                    cursor: zoom > 1 ? (isPanning ? 'grabbing' : 'grab') : 'default' 
+                    transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`, 
+                    cursor: zoom > 1 ? (isPanning ? 'grabbing' : 'grab') : 'zoom-in' 
                 }}
             >
               {(() => {
@@ -576,13 +646,20 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
                   retryNonce > 0 && rawProxySrc && !rawProxySrc.startsWith('data:') && !rawProxySrc.startsWith('blob:')
                     ? `${rawProxySrc}${rawProxySrc.includes('?') ? '&' : '?'}_r=${retryNonce}`
                     : rawProxySrc;
+                const isRotated90 = rotation % 180 !== 0;
                 return (
                   <img 
                     key={`${currentIndex}_${retryNonce}`}
                     src={effectiveSrc} 
                     alt="HD Preview" 
-                    className={`max-w-[98vw] max-h-[98%] object-contain shadow-[0_50px_100px_rgba(0,0,0,0.6)] rounded-sm transition-transform duration-200 ${loadError ? 'opacity-0 w-[280px] h-[220px]' : ''}`}
-                    style={{ imageRendering: 'auto', transform: `rotate(${rotation}deg)` }} 
+                    draggable={false}
+                    className={`w-auto h-auto object-contain shadow-[0_30px_80px_rgba(0,0,0,0.65)] rounded-sm transition-transform duration-200 ${loadError ? 'opacity-0 w-[280px] h-[220px]' : ''}`}
+                    style={{
+                      imageRendering: 'auto',
+                      maxWidth: isRotated90 ? 'calc(100dvh - 156px)' : '92vw',
+                      maxHeight: isRotated90 ? '92vw' : 'calc(100dvh - 156px)',
+                      transform: `rotate(${rotation}deg)`,
+                    }} 
                     onLoad={() => setLoadError(null)}
                     onError={async () => {
                       try {
@@ -623,26 +700,98 @@ export const ImageEditorModal: React.FC<ImageEditorModalProps> = ({
 
             {/* Floating Navigation Controls */}
             {images.length > 1 && (
-              <>
-                <button onClick={handlePrev} aria-label="Ảnh trước" className="absolute left-3 sm:left-6 w-12 h-12 sm:w-14 sm:h-14 bg-white/10 hover:bg-white/20 rounded-full backdrop-blur-xl z-40 transition-all border border-white/10 active:scale-90 flex items-center justify-center shadow-2xl group"><ChevronLeft className="w-7 h-7 sm:w-8 sm:h-8 text-white/80 group-hover:text-white transition-colors" /></button>
-                <button onClick={handleNext} aria-label="Ảnh tiếp theo" className="absolute right-3 sm:right-6 w-12 h-12 sm:w-14 sm:h-14 bg-white/10 hover:bg-white/20 rounded-full backdrop-blur-xl z-40 transition-all border border-white/10 active:scale-90 flex items-center justify-center shadow-2xl group"><ChevronRight className="w-7 h-7 sm:w-8 sm:h-8 text-white/80 group-hover:text-white transition-colors" /></button>
-              </>
+              <div
+                onMouseDown={(e) => e.stopPropagation()}
+                onMouseUp={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
+                onTouchEnd={(e) => e.stopPropagation()}
+              >
+                <button type="button" onClick={handlePrev} aria-label="Ảnh trước" className="absolute left-3 sm:left-6 top-1/2 -translate-y-1/2 w-11 h-11 sm:w-12 sm:h-12 bg-white/10 hover:bg-white/25 rounded-full backdrop-blur-xl z-40 transition-all border border-white/15 active:scale-90 flex items-center justify-center shadow-2xl group cursor-pointer"><ChevronLeft className="w-6 h-6 sm:w-7 sm:h-7 text-white/85 group-hover:text-white transition-colors" /></button>
+                <button type="button" onClick={handleNext} aria-label="Ảnh tiếp theo" className="absolute right-3 sm:right-6 top-1/2 -translate-y-1/2 w-11 h-11 sm:w-12 sm:h-12 bg-white/10 hover:bg-white/25 rounded-full backdrop-blur-xl z-40 transition-all border border-white/15 active:scale-90 flex items-center justify-center shadow-2xl group cursor-pointer"><ChevronRight className="w-6 h-6 sm:w-7 sm:h-7 text-white/85 group-hover:text-white transition-colors" /></button>
+              </div>
             )}
 
-            {/* Bottom Floating Stats / Zoom */}
+            {/* Bottom Floating Zoom & Rotation Controls */}
             {!loadError && (
-                <div className="absolute bottom-6 left-1/2 -translate-x-1/2 flex items-center gap-2 sm:gap-4 bg-[#0f172a]/95 backdrop-blur-2xl px-4 py-2 rounded-full border border-white/10 z-40 shadow-2xl ring-1 ring-white/5 animate-in slide-in-from-bottom-4">
-                    <button onClick={() => setZoom(z => Math.max(1, z - 0.5))} aria-label="Thu nhỏ" className="min-w-[44px] min-h-[44px] flex items-center justify-center text-white/60 hover:text-white transition-colors active:scale-90" title="Thu nhỏ"><ZoomOut className="w-5 h-5"/></button>
-                    <button 
-                        onClick={() => { setZoom(1); setPan({x:0,y:0}); }}
-                        className="flex flex-col items-center justify-center min-w-[60px] min-h-[44px] hover:bg-white/10 px-2 py-1 rounded-xl transition-colors"
+                <div
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onMouseUp={(e) => e.stopPropagation()}
+                  onTouchStart={(e) => e.stopPropagation()}
+                  onTouchEnd={(e) => e.stopPropagation()}
+                  onWheel={(e) => e.stopPropagation()}
+                  className="absolute bottom-4 sm:bottom-6 left-1/2 -translate-x-1/2 flex items-center gap-1.5 sm:gap-2.5 bg-[#0f172a]/95 backdrop-blur-2xl px-3 sm:px-4 py-1.5 rounded-full border border-white/15 z-40 shadow-2xl ring-1 ring-white/5 max-w-[94vw]"
+                >
+                    <button
+                      type="button"
+                      onClick={() => adjustZoomBy(-0.5)}
+                      disabled={zoom <= 1}
+                      aria-label="Thu nhỏ"
+                      className="min-w-[40px] min-h-[40px] flex items-center justify-center text-white/75 hover:text-white disabled:opacity-30 transition-colors active:scale-90 cursor-pointer"
+                      title="Thu nhỏ (-)"
                     >
-                        <span className="text-[12px] font-black text-white leading-none">{Math.round(zoom * 100)}%</span>
-                        <span className="text-[7px] font-black text-blue-400 uppercase tracking-widest mt-1">Reset</span>
+                      <ZoomOut className="w-4.5 h-4.5"/>
                     </button>
-                    <button onClick={() => setZoom(z => Math.min(8, z + 0.5))} aria-label="Phóng to" className="min-w-[44px] min-h-[44px] flex items-center justify-center text-white/60 hover:text-white transition-colors active:scale-90" title="Phóng to"><ZoomIn className="w-5 h-5"/></button>
-                    <div className="w-px h-6 bg-white/10" />
-                    <button onClick={handleRotate} aria-label="Xoay 90 độ" className="min-w-[44px] min-h-[44px] flex items-center justify-center text-white/60 hover:text-white transition-colors active:scale-90" title="Xoay 90°"><RotateCw className="w-5 h-5" /></button>
+
+                    <input
+                      type="range"
+                      min={100}
+                      max={800}
+                      step={10}
+                      value={Math.round(zoom * 100)}
+                      onChange={(e) => {
+                        const val = Number(e.target.value) / 100;
+                        setZoom(val);
+                        if (val <= 1.02) setPan({ x: 0, y: 0 });
+                      }}
+                      aria-label="Tỷ lệ phóng to thu nhỏ"
+                      className="hidden sm:block w-24 md:w-32 h-1.5 bg-white/20 rounded-full appearance-none accent-blue-500 cursor-pointer"
+                    />
+
+                    <button 
+                        type="button"
+                        onClick={resetZoomPan}
+                        className="flex flex-col items-center justify-center min-w-[54px] min-h-[40px] hover:bg-white/10 px-2 py-1 rounded-xl transition-colors cursor-pointer"
+                        title="Vừa màn hình (0)"
+                    >
+                        <span className="text-[12px] font-bold font-mono tabular-nums text-white leading-none">{Math.round(zoom * 100)}%</span>
+                        <span className="text-[8px] font-bold text-blue-400 uppercase tracking-wider mt-0.5">Vừa màn</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => adjustZoomBy(0.5)}
+                      disabled={zoom >= 8}
+                      aria-label="Phóng to"
+                      className="min-w-[40px] min-h-[40px] flex items-center justify-center text-white/75 hover:text-white disabled:opacity-30 transition-colors active:scale-90 cursor-pointer"
+                      title="Phóng to (+)"
+                    >
+                      <ZoomIn className="w-4.5 h-4.5"/>
+                    </button>
+
+                    <div className="w-px h-5 bg-white/15" />
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (zoom > 1.05) resetZoomPan();
+                        else setZoom(2);
+                      }}
+                      aria-label="Phóng to 200% hoặc vừa màn hình"
+                      className="min-w-[40px] min-h-[40px] flex items-center justify-center text-white/75 hover:text-white transition-colors active:scale-90 cursor-pointer"
+                      title={zoom > 1.05 ? 'Thu gọn vừa màn hình' : 'Phóng to nhanh 200%'}
+                    >
+                      <Maximize2 className="w-4 h-4" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleRotate}
+                      aria-label="Xoay 90 độ"
+                      className="min-w-[40px] min-h-[40px] flex items-center justify-center text-white/75 hover:text-white transition-colors active:scale-90 cursor-pointer"
+                      title="Xoay 90°"
+                    >
+                      <RotateCw className="w-4 h-4" />
+                    </button>
                 </div>
             )}
           </>

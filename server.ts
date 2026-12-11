@@ -434,7 +434,7 @@ app.post('/api/subcontractor-bookings/reconcile', requireM03Reconcile, async (_r
 app.get('/api/subcontractor-bookings/:id/related-sqc', requireM03View, async (req, res) => {
   try {
     const result = await dbService.getRelatedSqcInspectionsForBooking(req.params.id);
-    res.json(result);
+    res.json(storageService.signPublicMediaUrls(result, 86400));
   } catch (err: any) {
     sendErr(res, err);
   }

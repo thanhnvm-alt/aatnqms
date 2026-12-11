@@ -3226,6 +3226,13 @@ interface SqcLightRow {
   bookingId?: string;
   bookingCode?: string;
   sourceTable: string;
+  images?: string[];
+  deliveryNoteImages?: string[];
+  reportImages?: string[];
+  drawingImages?: string[];
+  allImages?: string[];
+  deliveryNoteImage?: string;
+  reportImage?: string;
 }
 
 interface ErpPoPrBridge {
@@ -3528,6 +3535,122 @@ async function fetchAllSqcLightSummaries(): Promise<SqcLightRow[]> {
       ? Number(row.failed_qty)
       : (row.qty_fail !== null && row.qty_fail !== undefined ? Number(row.qty_fail) : undefined);
 
+    let images: string[] = [];
+    let reportImages: string[] = [];
+    let deliveryNoteImages: string[] = [];
+    let drawingImages: string[] = [];
+
+    const parseArr = (raw: any): any[] => {
+      if (!raw) return [];
+      try {
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    };
+
+    const isLikelyImageEntry = (item: any): string | null => {
+      if (!item) return null;
+      if (typeof item === 'string') {
+        const s = item.trim();
+        if (!s) return null;
+        if (/\.(xlsx|xls|xlsm|csv|pdf|docx|doc|pptx|ppt|zip|rar|7z|dwg|dxf)(\?|$)/i.test(s)) return null;
+        return s;
+      }
+      if (typeof item === 'object') {
+        const url = String(item.url || item.src || item.imageUrl || '').trim();
+        if (!url) return null;
+        const mime = String(item.mimeType || item.contentType || item.type || '').toLowerCase();
+        const name = String(item.name || item.title || item.filename || '').toLowerCase();
+        if (mime && !mime.startsWith('image/')) return null;
+        if (/\.(xlsx|xls|xlsm|csv|pdf|docx|doc|pptx|ppt|zip|rar|7z|dwg|dxf)(\?|$)/i.test(name || url)) return null;
+        return url;
+      }
+      return null;
+    };
+
+    const collectValidImages = (arr: any[]): string[] => {
+      const out: string[] = [];
+      for (const entry of arr) {
+        const url = isLikelyImageEntry(entry);
+        if (url) out.push(url);
+      }
+      return out;
+    };
+
+    let parsedData: any = null;
+    if (row.data) {
+      try {
+        parsedData = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
+      } catch {}
+    }
+
+    images.push(...collectValidImages(parseArr(row.images_json)));
+    if (Array.isArray(parsedData?.images)) images.push(...collectValidImages(parsedData.images));
+
+    reportImages.push(...collectValidImages(parseArr(row.report_images_json)));
+    if (Array.isArray(parsedData?.reportImages)) reportImages.push(...collectValidImages(parsedData.reportImages));
+
+    deliveryNoteImages.push(...collectValidImages(parseArr(row.delivery_images_json)));
+    if (Array.isArray(parsedData?.deliveryNoteImages)) deliveryNoteImages.push(...collectValidImages(parsedData.deliveryNoteImages));
+
+    if (Array.isArray(parsedData?.drawingImages)) {
+      drawingImages.push(...collectValidImages(parsedData.drawingImages));
+    }
+
+    const extraNestedImages: string[] = [];
+    const materialsArr = parseArr(row.materials_json);
+    const dataMaterialsArr = Array.isArray(parsedData?.materials) ? parsedData.materials : [];
+    for (const m of [...materialsArr, ...dataMaterialsArr]) {
+      if (Array.isArray(m?.images)) {
+        extraNestedImages.push(...collectValidImages(m.images));
+      }
+    }
+
+    const itemsArr = parseArr(row.items_json);
+    const dataItemsArr = Array.isArray(parsedData?.items) ? parsedData.items : [];
+    for (const it of [...itemsArr, ...dataItemsArr]) {
+      if (Array.isArray(it?.images)) {
+        extraNestedImages.push(...collectValidImages(it.images));
+      }
+    }
+
+    for (const doc of [...parseArr(row.supporting_docs_json), ...(Array.isArray(parsedData?.supportingDocs) ? parsedData.supportingDocs : [])]) {
+      const url = isLikelyImageEntry(doc);
+      if (url) extraNestedImages.push(url);
+    }
+
+    for (const doc of [...parseArr(row.reference_docs_json), ...(Array.isArray(parsedData?.referenceDocs) ? parsedData.referenceDocs : [])]) {
+      const url = isLikelyImageEntry(doc);
+      if (url) extraNestedImages.push(url);
+    }
+
+    for (const cmt of [...parseArr(row.comments_json), ...(Array.isArray(parsedData?.comments) ? parsedData.comments : [])]) {
+      if (Array.isArray(cmt?.images)) {
+        extraNestedImages.push(...collectValidImages(cmt.images));
+      }
+    }
+
+    const deliveryNoteImage = isLikelyImageEntry(parsedData?.deliveryNoteImage) || undefined;
+    const reportImage = isLikelyImageEntry(parsedData?.reportImage) || undefined;
+
+    const dedupe = (arr: string[]) => Array.from(new Set(arr.filter(Boolean)));
+    const uniqueImages = dedupe(images);
+    const uniqueReportImages = dedupe(reportImages);
+    const uniqueDeliveryImages = dedupe(deliveryNoteImages);
+    const uniqueDrawingImages = dedupe(drawingImages);
+
+    const allImages = dedupe([
+      ...uniqueImages,
+      ...uniqueReportImages,
+      ...uniqueDeliveryImages,
+      ...uniqueDrawingImages,
+      ...extraNestedImages,
+      ...(reportImage ? [reportImage] : []),
+      ...(deliveryNoteImage ? [deliveryNoteImage] : []),
+    ]);
+
     return {
       id: row.id,
       type: row.type || defaultType,
@@ -3553,6 +3676,13 @@ async function fetchAllSqcLightSummaries(): Promise<SqcLightRow[]> {
       bookingId: row.booking_id || row.b_id || undefined,
       bookingCode: row.booking_code || row.b_code || undefined,
       sourceTable,
+      images: uniqueImages.length > 0 ? uniqueImages : undefined,
+      deliveryNoteImages: uniqueDeliveryImages.length > 0 ? uniqueDeliveryImages : undefined,
+      reportImages: uniqueReportImages.length > 0 ? uniqueReportImages : undefined,
+      drawingImages: uniqueDrawingImages.length > 0 ? uniqueDrawingImages : undefined,
+      allImages: allImages.length > 0 ? allImages : undefined,
+      deliveryNoteImage,
+      reportImage,
     };
   };
 
@@ -3598,6 +3728,15 @@ async function fetchAllSqcLightSummaries(): Promise<SqcLightRow[]> {
              ${colOrNull('qty_fail', 'numeric')},
              ${colOrNull('inspector')},
              ${colOrNull('inspector_name')},
+             ${colOrNull('data')},
+             ${colOrNull('items_json')},
+             ${colOrNull('materials_json')},
+             ${colOrNull('images_json')},
+             ${colOrNull('delivery_images_json')},
+             ${colOrNull('report_images_json')},
+             ${colOrNull('supporting_docs_json')},
+             ${colOrNull('reference_docs_json')},
+             ${colOrNull('comments_json')},
              ${hasData ? `substring(data from '"booking_?[cC]ode"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS b_code,
              ${hasData ? `substring(data from '"booking_?[iI]d"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS b_id,
              ${hasData ? `COALESCE(NULLIF(substring(data from '"supplierName"[[:space:]]*:[[:space:]]*"([^"]+)"'), ''), NULLIF(substring(data from '"supplier"[[:space:]]*:[[:space:]]*"([^"]+)"'), ''))` : 'NULL::text'} AS supplier_json,
@@ -3645,6 +3784,15 @@ async function fetchAllSqcLightSummaries(): Promise<SqcLightRow[]> {
              ${colOrNull('passed_qty', 'numeric')},
              ${colOrNull('failed_qty', 'numeric')},
              ${colOrNull('created_by')},
+             ${colOrNull('data')},
+             ${colOrNull('items_json')},
+             ${colOrNull('materials_json')},
+             ${colOrNull('images_json')},
+             ${colOrNull('delivery_images_json')},
+             ${colOrNull('report_images_json')},
+             ${colOrNull('supporting_docs_json')},
+             ${colOrNull('reference_docs_json')},
+             ${colOrNull('comments_json')},
              ${hasData ? `substring(data from '"booking_?[cC]ode"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS b_code,
              ${hasData ? `substring(data from '"booking_?[iI]d"[[:space:]]*:[[:space:]]*"([^"]+)"')` : 'NULL::text'} AS b_id,
              ${hasData ? `COALESCE(NULLIF(substring(data from '"supplierName"[[:space:]]*:[[:space:]]*"([^"]+)"'), ''), NULLIF(substring(data from '"supplier"[[:space:]]*:[[:space:]]*"([^"]+)"'), ''))` : 'NULL::text'} AS supplier_json
@@ -3869,6 +4017,13 @@ function matchBookingAgainstSqcRows(
       bookingCode: row.bookingCode,
       matchReasons: Array.from(reasons),
       sourceTable: row.sourceTable,
+      images: row.images,
+      deliveryNoteImages: row.deliveryNoteImages,
+      reportImages: row.reportImages,
+      drawingImages: row.drawingImages,
+      allImages: row.allImages,
+      deliveryNoteImage: row.deliveryNoteImage,
+      reportImage: row.reportImage,
     });
   }
 

@@ -623,7 +623,7 @@ export function canViewM03RelatedSqc(
 ): boolean {
   if (!user) return false;
   const roleUpper = String(user.role || user.roleUpper || '').toUpperCase().trim();
-  if (roleUpper === 'ADMIN') return true;
+  if (roleUpper === 'ADMIN' || roleUpper === 'PURCHASING') return true;
   if (roleUpper === 'GUEST' || roleUpper === 'VENDOR') return false;
   const sqcModule = mapSqcTypeToModuleId(reportType);
   const directMatch =
@@ -636,15 +636,8 @@ export function canViewM03RelatedSqc(
   // If the user has M03 view and any SQC inspect/view rights, allow opening linked SQC reports
   // (e.g. SQC_TP inspected cross-type by a QC with SQC_BTP/SQC_MAT permissions).
   const isSqcReport = !reportType || String(reportType).toUpperCase().trim().startsWith('SQC');
-  if (isSqcReport && canViewM03(user, rolesList)) {
-    return (
-      checkModuleActionPermission(user, rolesList, 'SQC_MAT', 'VIEW') ||
-      checkModuleActionPermission(user, rolesList, 'SQC_VT', 'VIEW') ||
-      checkModuleActionPermission(user, rolesList, 'SQC_BTP', 'VIEW') ||
-      checkModuleActionPermission(user, rolesList, 'SQC_TP', 'VIEW') ||
-      checkModuleActionPermission(user, rolesList, 'SQC_MAT', 'CREATE') ||
-      checkModuleActionPermission(user, rolesList, 'SQC_BTP', 'CREATE')
-    );
+  if (isSqcReport && (canViewM03(user, rolesList) || roleUpper === 'PURCHASING')) {
+    return true;
   }
   return false;
 }

@@ -638,6 +638,13 @@ export interface RelatedSqcReport {
   bookingCode?: string;
   matchReasons: RelatedSqcMatchReason[];
   sourceTable?: string;
+  images?: string[];
+  deliveryNoteImages?: string[];
+  reportImages?: string[];
+  drawingImages?: string[];
+  allImages?: string[];
+  deliveryNoteImage?: string;
+  reportImage?: string;
 }
 
 export interface RelatedSqcResponse {

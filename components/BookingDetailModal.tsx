@@ -18,7 +18,10 @@ import {
   fetchSubcontractorBookingById,
   reconcileSubcontractorBookingsApi,
   manualOverrideBookingStatusApi,
+  fetchInspectionById,
 } from '../services/apiService.js';
+import { ImageEditorModal } from './ImageEditorModal.js';
+import { PdfExportModal } from '../src/components/PdfExportModal.js';
 import { Combobox, ComboboxOption } from '../src/components/qms/Combobox.js';
 import {
   FileText,
@@ -47,6 +50,7 @@ import {
   ShieldCheck,
   AlertTriangle,
   Eye,
+  Camera,
 } from 'lucide-react';
 import { ProxyImage } from '../src/components/ProxyImage.js';
 import { BookingAttachmentReviewModal } from './BookingAttachmentReviewModal';
@@ -168,6 +172,35 @@ export const BookingDetailModal: React.FC<BookingDetailModalProps> = ({
   const [manualReason, setManualReason] = useState('');
   const [isSavingManualStatus, setIsSavingManualStatus] = useState(false);
   const [manualStatusError, setManualStatusError] = useState<string | null>(null);
+
+  const [lightboxState, setLightboxState] = useState<{ images: string[]; index: number } | null>(null);
+  const [pdfExportInspection, setPdfExportInspection] = useState<any | null>(null);
+  const [showPdfModal, setShowPdfModal] = useState(false);
+  const [fetchingPdfId, setFetchingPdfId] = useState<string | null>(null);
+
+  const handleOpenPdfForSqc = async (sqcId: string) => {
+    if (fetchingPdfId) return;
+    setFetchingPdfId(sqcId);
+    try {
+      const fullInsp = await fetchInspectionById(sqcId, { noCache: true });
+      if (fullInsp) {
+        setPdfExportInspection(fullInsp);
+        setShowPdfModal(true);
+      } else {
+        setReconcileNotice({
+          type: 'error',
+          text: `Không tìm thấy chi tiết báo cáo SQC ${sqcId} để xuất PDF.`,
+        });
+      }
+    } catch (err: any) {
+      setReconcileNotice({
+        type: 'error',
+        text: err?.message || `Lỗi khi tải chi tiết báo cáo SQC ${sqcId} để xuất PDF.`,
+      });
+    } finally {
+      setFetchingPdfId(null);
+    }
+  };
 
   const sqcSectionRef = useRef<HTMLDivElement | null>(null);
   const manualPanelRef = useRef<HTMLFormElement | null>(null);
@@ -1444,25 +1477,87 @@ export const BookingDetailModal: React.FC<BookingDetailModalProps> = ({
                             {r.inspectedQuantity ? `${r.passedQuantity ?? 0}/${r.inspectedQuantity}` : r.score ? `${r.score}%` : '—'}
                           </span>
                         </div>
-                        {Boolean(onViewInspection) && canViewM03RelatedSqc(currentUser, r.type, rolesList) && (
+                        {(() => {
+                          const uniqueReportImages = Array.from(
+                            new Set(
+                              [
+                                ...(r.allImages || []),
+                                ...(r.images || []),
+                                ...(r.reportImages || []),
+                                ...(r.deliveryNoteImages || []),
+                                ...(r.drawingImages || []),
+                                r.reportImage,
+                                r.deliveryNoteImage,
+                              ].filter(Boolean) as string[]
+                            )
+                          );
+                          return (
+                            <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
+                              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
+                                <Camera className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                                <span>Dải ảnh nghiệm thu ({uniqueReportImages.length}):</span>
+                              </div>
+                              {uniqueReportImages.length > 0 ? (
+                                <div className="flex items-center gap-2 overflow-x-auto py-1">
+                                  {uniqueReportImages.map((imgUrl, imgIdx) => (
+                                    <button
+                                      key={`${imgUrl}-${imgIdx}`}
+                                      type="button"
+                                      onClick={() => setLightboxState({ images: uniqueReportImages, index: imgIdx })}
+                                      className="group relative flex-shrink-0 w-16 h-16 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 hover:ring-2 hover:ring-blue-500 transition-all cursor-zoom-in bg-white dark:bg-slate-900 shadow-2xs"
+                                      title="Bấm để phóng to ảnh nghiệm thu"
+                                    >
+                                      <ProxyImage
+                                        src={imgUrl}
+                                        alt="SQC"
+                                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                                        allowDirectOpen={false}
+                                      />
+                                    </button>
+                                  ))}
+                                </div>
+                              ) : (
+                                <div className="text-xs text-slate-400 dark:text-slate-500 italic">
+                                  Phiếu SQC này chưa có ảnh nghiệm thu đính kèm
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
+                        <div className="flex flex-col gap-1.5 pt-1">
+                          {Boolean(onViewInspection) && canViewM03RelatedSqc(currentUser, r.type, rolesList) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onClose();
+                                onViewInspection!(r.id);
+                              }}
+                              className="w-full min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 text-xs font-semibold hover:bg-blue-100 transition-colors cursor-pointer"
+                            >
+                              Mở phiếu <ChevronRight className="w-4 h-4" />
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() => {
-                              onClose();
-                              onViewInspection!(r.id);
-                            }}
-                            className="w-full min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 text-xs font-semibold hover:bg-blue-100 transition-colors cursor-pointer"
+                            onClick={() => handleOpenPdfForSqc(r.id)}
+                            disabled={fetchingPdfId === r.id}
+                            className="w-full min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
                           >
-                            Mở phiếu <ChevronRight className="w-4 h-4" />
+                            {fetchingPdfId === r.id ? (
+                              <RefreshCw className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                            ) : (
+                              <Download className="w-3.5 h-3.5 text-blue-600" />
+                            )}
+                            <span>Tải PDF báo cáo SQC</span>
                           </button>
-                        )}
+                        </div>
                       </div>
                     );
                   })}
                 </div>
 
                 {/* Desktop & Tablet Table (>= md) */}
-                <div className="hidden md:block overflow-x-auto max-h-72 overflow-y-auto">
+                <div className="hidden md:block overflow-x-auto max-h-[420px] overflow-y-auto">
                   <table className="w-full text-left text-sm">
                     <thead className="bg-slate-100 dark:bg-slate-800 text-xs font-semibold uppercase text-slate-700 dark:text-slate-200 border-b border-slate-200 dark:border-slate-700 sticky top-0 z-10">
                       <tr>
@@ -1544,98 +1639,170 @@ export const BookingDetailModal: React.FC<BookingDetailModalProps> = ({
                             (r.bookingCode && r.bookingCode.trim().toLowerCase() !== activeCodeLower))
                         );
 
+                        const uniqueReportImages = Array.from(
+                          new Set(
+                            [
+                              ...(r.allImages || []),
+                              ...(r.images || []),
+                              ...(r.reportImages || []),
+                              ...(r.deliveryNoteImages || []),
+                              ...(r.drawingImages || []),
+                              r.reportImage,
+                              r.deliveryNoteImage,
+                            ].filter(Boolean) as string[]
+                          )
+                        );
+
                         return (
-                          <tr
-                            key={r.id}
-                            onClick={() => {
-                              if (canOpenReport && onViewInspection) {
-                                onClose();
-                                onViewInspection(r.id);
-                              }
-                            }}
-                            className={`transition-colors group ${canOpenReport ? 'hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer' : ''}`}
-                          >
-                            <td className="px-3 py-2.5 align-top">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className={`font-mono text-xs font-semibold text-blue-600 dark:text-blue-400 ${canOpenReport ? 'group-hover:underline' : ''}`}>
-                                  {r.id}
-                                </span>
-                                {isSameBooking && (
-                                  <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[10px] font-semibold">
-                                    Đợt này
+                          <React.Fragment key={r.id}>
+                            <tr
+                              onClick={() => {
+                                if (canOpenReport && onViewInspection) {
+                                  onClose();
+                                  onViewInspection(r.id);
+                                }
+                              }}
+                              className={`transition-colors group ${canOpenReport ? 'hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer' : ''}`}
+                            >
+                              <td className="px-3 py-2.5 align-top">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className={`font-mono text-xs font-semibold text-blue-600 dark:text-blue-400 ${canOpenReport ? 'group-hover:underline' : ''}`}>
+                                    {r.id}
                                   </span>
-                                )}
-                                {isOtherBooking && (
-                                  <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 text-[10px] font-semibold">
-                                    Đợt khác{r.bookingCode ? `: ${r.bookingCode}` : ''}
-                                  </span>
-                                )}
-                              </div>
-                              <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex items-center gap-1.5 flex-wrap">
-                                <span className="font-semibold text-slate-700 dark:text-slate-300">
-                                  {typeLabel}
-                                </span>
-                                {r.matchReasons.length > 0 && (
-                                  <>
-                                    <span aria-hidden="true">·</span>
-                                    <span>
-                                      {r.matchReasons.map((m) => reasonLabels[m] || m).join(' · ')}
+                                  {isSameBooking && (
+                                    <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[10px] font-semibold">
+                                      Đợt này
                                     </span>
-                                  </>
-                                )}
-                              </div>
-                            </td>
-                            <td className="px-3 py-2.5 align-top font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums whitespace-nowrap">
-                              {poPrDisplay}
-                            </td>
-                            <td className="px-3 py-2.5 align-top font-mono text-xs text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                              {r.date || '—'}
-                            </td>
-                            <td className="px-3 py-2.5 align-top text-xs text-slate-700 dark:text-slate-300">
-                              {r.inspectorName || '—'}
-                            </td>
-                            <td className="px-3 py-2.5 align-top text-right font-mono text-xs text-cyan-700 dark:text-cyan-400 font-semibold tabular-nums whitespace-nowrap">
-                              <div>
-                                {hasQty
-                                  ? `${r.passedQuantity ?? 0}/${r.inspectedQuantity}`
-                                  : r.score !== undefined && r.score > 0
-                                    ? `${r.score}%`
-                                    : '—'}
-                              </div>
-                              {Number(r.failedQuantity || 0) > 0 && (
-                                <div className="text-[11px] font-semibold text-red-600 dark:text-red-400">
-                                  Lỗi: {r.failedQuantity}
+                                  )}
+                                  {isOtherBooking && (
+                                    <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 text-[10px] font-semibold">
+                                      Đợt khác{r.bookingCode ? `: ${r.bookingCode}` : ''}
+                                    </span>
+                                  )}
                                 </div>
-                              )}
-                            </td>
-                            <td className="px-3 py-2.5 align-top whitespace-nowrap">
-                              <span
-                                className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium border ${statusBadgeClass}`}
-                              >
-                                {statusLabel}
-                              </span>
-                            </td>
-                            <td className="px-3 py-2.5 align-top text-right whitespace-nowrap no-print">
-                              {canOpenReport ? (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    if (onViewInspection) {
-                                      onClose();
-                                      onViewInspection(r.id);
-                                    }
-                                  }}
-                                  className="inline-flex items-center gap-1 min-h-[44px] lg:min-h-[34px] px-3 py-1.5 rounded-lg text-xs font-semibold text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/30 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                                <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-semibold text-slate-700 dark:text-slate-300">
+                                    {typeLabel}
+                                  </span>
+                                  {r.matchReasons.length > 0 && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span>
+                                        {r.matchReasons.map((m) => reasonLabels[m] || m).join(' · ')}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="px-3 py-2.5 align-top font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums whitespace-nowrap">
+                                {poPrDisplay}
+                              </td>
+                              <td className="px-3 py-2.5 align-top font-mono text-xs text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                                {r.date || '—'}
+                              </td>
+                              <td className="px-3 py-2.5 align-top text-xs text-slate-700 dark:text-slate-300">
+                                {r.inspectorName || '—'}
+                              </td>
+                              <td className="px-3 py-2.5 align-top text-right font-mono text-xs text-cyan-700 dark:text-cyan-400 font-semibold tabular-nums whitespace-nowrap">
+                                <div>
+                                  {hasQty
+                                    ? `${r.passedQuantity ?? 0}/${r.inspectedQuantity}`
+                                    : r.score !== undefined && r.score > 0
+                                      ? `${r.score}%`
+                                      : '—'}
+                                </div>
+                                {Number(r.failedQuantity || 0) > 0 && (
+                                  <div className="text-[11px] font-semibold text-red-600 dark:text-red-400">
+                                    Lỗi: {r.failedQuantity}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="px-3 py-2.5 align-top whitespace-nowrap">
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium border ${statusBadgeClass}`}
                                 >
-                                  Mở phiếu
-                                  <ChevronRight className="w-3.5 h-3.5" />
-                                </button>
-                              ) : (
-                                <span className="text-xs text-slate-400 dark:text-slate-500">—</span>
-                              )}
-                            </td>
-                          </tr>
+                                  {statusLabel}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2.5 align-top text-right whitespace-nowrap no-print">
+                                <div className="flex flex-col items-end gap-1.5">
+                                  {canOpenReport ? (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        if (onViewInspection) {
+                                          onClose();
+                                          onViewInspection(r.id);
+                                        }
+                                      }}
+                                      className="inline-flex items-center gap-1 min-h-[32px] px-2.5 py-1 rounded-lg text-xs font-semibold text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/30 transition-colors whitespace-nowrap cursor-pointer"
+                                    >
+                                      Mở phiếu
+                                      <ChevronRight className="w-3.5 h-3.5" />
+                                    </button>
+                                  ) : (
+                                    <span className="text-xs text-slate-400 dark:text-slate-500">—</span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleOpenPdfForSqc(r.id);
+                                    }}
+                                    disabled={fetchingPdfId === r.id}
+                                    className="inline-flex items-center gap-1 min-h-[30px] px-2.5 py-1 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                                    title="Xem trước & Tải PDF báo cáo ISO A4"
+                                  >
+                                    {fetchingPdfId === r.id ? (
+                                      <RefreshCw className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                                    ) : (
+                                      <Download className="w-3.5 h-3.5 text-blue-600" />
+                                    )}
+                                    <span>Tải PDF</span>
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                            {/* Dải hình ảnh nghiệm thu hiển thị ngay dưới hàng thông tin báo cáo SQC */}
+                            <tr key={`${r.id}-images`} className="bg-slate-50/70 dark:bg-slate-800/40 border-b border-slate-200 dark:border-slate-800">
+                              <td colSpan={7} className="px-4 py-2.5">
+                                <div className="flex items-center gap-3">
+                                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300 shrink-0">
+                                    <Camera className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                                    <span>Dải ảnh nghiệm thu ({uniqueReportImages.length}):</span>
+                                  </div>
+                                  {uniqueReportImages.length > 0 ? (
+                                    <div className="flex items-center gap-2 overflow-x-auto py-0.5">
+                                      {uniqueReportImages.map((imgUrl, imgIdx) => (
+                                        <button
+                                          key={`${imgUrl}-${imgIdx}`}
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setLightboxState({ images: uniqueReportImages, index: imgIdx });
+                                          }}
+                                          className="group relative flex-shrink-0 w-16 h-16 sm:w-20 sm:h-20 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 hover:ring-2 hover:ring-blue-500 transition-all cursor-zoom-in bg-white dark:bg-slate-900 shadow-2xs"
+                                          title="Bấm để phóng to ảnh nghiệm thu"
+                                        >
+                                          <ProxyImage
+                                            src={imgUrl}
+                                            alt="Ảnh nghiệm thu SQC"
+                                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                                            allowDirectOpen={false}
+                                          />
+                                        </button>
+                                      ))}
+                                    </div>
+                                  ) : (
+                                    <span className="text-xs text-slate-400 dark:text-slate-500 italic">
+                                      Phiếu SQC này chưa có ảnh nghiệm thu đính kèm
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          </React.Fragment>
                         );
                       })}
                     </tbody>
@@ -1690,6 +1857,28 @@ export const BookingDetailModal: React.FC<BookingDetailModalProps> = ({
         </div>
       </div>
     </div>
+
+    {lightboxState && (
+      <ImageEditorModal
+        images={lightboxState.images}
+        initialIndex={lightboxState.index}
+        onClose={() => setLightboxState(null)}
+        readOnly={true}
+      />
+    )}
+
+    {showPdfModal && pdfExportInspection && (
+      <PdfExportModal
+        open={showPdfModal}
+        onClose={() => {
+          setShowPdfModal(false);
+          setPdfExportInspection(null);
+        }}
+        mode="inspection"
+        inspection={pdfExportInspection}
+        user={currentUser || { id: 'SYSTEM', name: 'Hệ thống QMS', role: 'ADMIN' }}
+      />
+    )}
     </>
   );
 
